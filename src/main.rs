@@ -14,7 +14,7 @@ mod rootsig;
 mod runner;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +46,7 @@ Fichiers reconnus : nom.cs.hlsl (calcul), nom.vs.hlsl et nom.ps.hlsl (graphique)
 Un .ps.hlsl seul reçoit un vertex shader généré.
 ";
 
+#[derive(Debug, PartialEq)]
 struct Options {
     dir: PathBuf,
     adapter: Option<String>,
@@ -74,9 +75,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         let mut value = |name: &str| rest.next().cloned().ok_or_else(|| format!("{name} attend une valeur"));
         match arg.as_str() {
             "--adapter" => options.adapter = Some(value("--adapter")?),
-            "--timeout" => {
-                options.timeout = value("--timeout")?.parse().map_err(|_| "--timeout attend un nombre de secondes".to_string())?
-            }
+            "--timeout" => options.timeout = value("--timeout")?.parse().map_err(|_| "--timeout attend un nombre de secondes".to_string())?,
             "--sm" => options.sm = value("--sm")?.replace('.', "_"),
             "--dxc" => options.dxc = Some(PathBuf::from(value("--dxc")?)),
             "--out" => options.out = PathBuf::from(value("--out")?),
@@ -163,8 +162,8 @@ fn new_salt() -> String {
 }
 
 /// Le chemin tel qu'on le taperait depuis le dossier courant, quand c'est possible.
-fn short_path(path: &std::path::Path) -> String {
-    let relative = std::env::current_dir().ok().and_then(|here| path.strip_prefix(here).ok().map(|p| p.to_path_buf()));
+fn short_path(path: &Path) -> String {
+    let relative = std::env::current_dir().ok().and_then(|here| path.strip_prefix(here).ok().map(Path::to_path_buf));
     relative.unwrap_or_else(|| path.to_path_buf()).display().to_string()
 }
 
@@ -176,7 +175,8 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     std::fs::create_dir_all(&options.out).map_err(|e| format!("{} : {e}", options.out.display()))?;
     let exe = std::env::current_exe().map_err(|e| format!("chemin de psobench : {e}"))?;
 
-    println!("Carte   : {} [{:04X}:{:04X}], pilote {}", adapter.name, adapter.vendor, adapter.device, adapter.driver.as_deref().unwrap_or("inconnu"));
+    let driver = adapter.driver.as_deref().unwrap_or("inconnu");
+    println!("Carte   : {} [{:04X}:{:04X}], pilote {driver}", adapter.name, adapter.vendor, adapter.device);
     println!("dxc     : {} ({})", dxc.version, short_path(&dxc.path));
     println!("Dossier : {} ({} pipeline(s), Shader Model {})", options.dir.display(), pipelines.len(), options.sm.replace('_', "."));
     for note in &notes {
@@ -220,8 +220,9 @@ fn run(options: &Options) -> Result<ExitCode, String> {
                 name: pipeline.name.clone(),
                 kind,
                 status: Status::Skipped,
+                signature: "skipped".into(),
                 ms: None,
-                detail: runner::first_line(&message),
+                detail: report::first_line(&message),
                 message: Some(message),
                 job: None,
             },
@@ -237,7 +238,9 @@ fn run(options: &Options) -> Result<ExitCode, String> {
         None => println!("Cache conservé (--keep-cache) : un pipeline déjà vu peut sortir du cache du pilote sans être recompilé."),
     }
     if options.validate && validated == Some(false) {
-        println!("Couche de débogage absente : installe « Outils graphiques » dans les fonctionnalités facultatives de Windows pour que --validate explique les refus.");
+        println!(
+            "Couche de débogage absente : installe « Outils graphiques » dans les fonctionnalités facultatives de Windows pour que --validate explique les refus."
+        );
     }
     for row in rows.iter().filter(|r| r.status.is_driver_fault()) {
         if let Some(job) = &row.job {
@@ -265,4 +268,56 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     println!("Rapport : {}", path.display());
 
     Ok(if rows.iter().any(|r| r.status.is_driver_fault()) { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// Un dossier qui existe toujours.
+    fn here() -> String {
+        std::env::temp_dir().display().to_string()
+    }
+
+    #[test]
+    fn a_folder_alone_takes_the_defaults() {
+        let options = parse(&args(&[&here()])).unwrap();
+        assert_eq!(options.dir, PathBuf::from(here()));
+        assert_eq!((options.timeout, options.sm.as_str(), options.out.as_path()), (60, "6_6", Path::new("psobench-out")));
+        assert!(!options.validate && !options.keep_cache && options.adapter.is_none() && options.dxc.is_none());
+    }
+
+    #[test]
+    fn options_are_read_in_any_order() {
+        let options =
+            parse(&args(&["--timeout", "5", "--sm", "6.5", &here(), "--adapter", "RX 7900", "--out", "ailleurs", "--validate", "--keep-cache"]))
+                .unwrap();
+        assert_eq!(options.timeout, 5);
+        assert_eq!(options.sm, "6_5", "6.5 et 6_5 disent la même chose");
+        assert_eq!(options.adapter.as_deref(), Some("RX 7900"));
+        assert_eq!(options.out, PathBuf::from("ailleurs"));
+        assert!(options.validate && options.keep_cache);
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let error = |words: &[&str]| parse(&args(words)).unwrap_err();
+        assert!(error(&[]).contains("il manque le dossier"));
+        assert!(error(&[&here(), "--timeout"]).contains("--timeout attend une valeur"));
+        assert!(error(&[&here(), "--timeout", "vite"]).contains("nombre de secondes"));
+        assert!(error(&[&here(), "--vite"]).contains("option inconnue : --vite"));
+        assert!(error(&[&here(), "autre"]).contains("argument en trop : autre"));
+        assert!(error(&["dossier-qui-n-existe-pas"]).contains("n'est pas un dossier"));
+    }
+
+    #[test]
+    fn a_salt_is_eight_hexadecimal_digits() {
+        let salt = new_salt();
+        assert_eq!(salt.len(), 8);
+        assert!(salt.chars().all(|c| c.is_ascii_hexdigit()), "{salt}");
+    }
 }

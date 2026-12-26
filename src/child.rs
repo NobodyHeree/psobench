@@ -22,7 +22,7 @@ use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::LibraryLoader::*;
 
-use crate::job::{Job, Kind, Outcome};
+use crate::job::{ChildStatus, Job, Kind, Outcome};
 
 /// Début de la ligne que l'enfant écrit sur sa sortie d'erreur quand il plante.
 pub const CRASH_TAG: &str = "PSOBENCH-CRASH";
@@ -34,10 +34,11 @@ pub fn main(job_path: Option<&String>) -> ExitCode {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
         SetUnhandledExceptionFilter(Some(on_crash));
     }
-    let outcome = match job_path.ok_or_else(|| "chemin du travail manquant".to_string()).and_then(|p| load(p)) {
-        Ok(job) => build(&job).unwrap_or_else(|message| Outcome { status: "setup".into(), message: Some(message), ..Default::default() }),
-        Err(message) => Outcome { status: "setup".into(), message: Some(message), ..Default::default() },
-    };
+    let outcome = job_path
+        .ok_or_else(|| "chemin du travail manquant".to_string())
+        .and_then(|path| load(path))
+        .and_then(|job| build(&job))
+        .unwrap_or_else(|message| Outcome { status: ChildStatus::Setup, message: Some(message), ..Default::default() });
     println!("{}", serde_json::to_string(&outcome).unwrap_or_default());
     ExitCode::SUCCESS
 }
@@ -121,21 +122,21 @@ fn build(job: &Job) -> Result<Outcome, String> {
         }
 
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI : {e}"))?;
-        let adapter: IDXGIAdapter1 = factory
-            .EnumAdapterByLuid(LUID { LowPart: job.luid_low, HighPart: job.luid_high })
-            .map_err(|e| format!("carte introuvable : {e}"))?;
+        let adapter: IDXGIAdapter1 =
+            factory.EnumAdapterByLuid(LUID { LowPart: job.luid_low, HighPart: job.luid_high }).map_err(|e| format!("carte introuvable : {e}"))?;
         let mut device: Option<ID3D12Device2> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("création du périphérique : {e}"))?;
         let device = device.ok_or("création du périphérique : aucun résultat")?;
 
-        // Sans cela, un pipeline déjà vu sort du cache et le compilateur du pilote ne travaille pas.
-        let mut cache_disabled = false;
+        // Une simple demande : les shaders de ce test ne servent qu'une fois, autant ne pas les
+        // ranger dans les caches. Le pilote reste libre de l'ignorer, et celui d'AMD garde le
+        // sien : ce qui garantit une vraie compilation, c'est le suffixe du point d'entrée.
         if job.disable_cache {
             if let Ok(device9) = device.cast::<ID3D12Device9>() {
                 let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER
                     | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS
                     | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
-                cache_disabled = device9.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE).is_ok();
+                let _ = device9.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE);
             }
         }
 
@@ -156,15 +157,15 @@ fn build(job: &Job) -> Result<Outcome, String> {
             Kind::Graphics => graphics(&device, &root, job)?,
         };
 
-        let mut outcome = Outcome { status: "ok".into(), ms, cache_disabled, validated, ..Default::default() };
+        let mut outcome = Outcome { status: ChildStatus::Ok, ms, validated, ..Default::default() };
         if let Err(error) = result {
             let lost = device.GetDeviceRemovedReason().is_err();
             let mut message = messages(&device);
             if message.is_empty() {
                 message = error.message().to_string();
             }
-            outcome.status = if lost { "lost".into() } else { "refused".into() };
-            outcome.hresult = Some(format!("0x{:08X}", error.code().0 as u32));
+            outcome.status = if lost { ChildStatus::Lost } else { ChildStatus::Refused };
+            outcome.hresult = Some(error.code().0 as u32);
             outcome.message = Some(message);
         }
         Ok(outcome)
@@ -175,11 +176,7 @@ type Created = (windows::core::Result<ID3D12PipelineState>, f64);
 
 unsafe fn compute(device: &ID3D12Device2, root: &ID3D12RootSignature, job: &Job) -> Result<Created, String> {
     let cs = read(&job.cs)?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: ManuallyDrop::new(Some(root.clone())),
-        CS: bytecode(&cs),
-        ..Default::default()
-    };
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: ManuallyDrop::new(Some(root.clone())), CS: bytecode(&cs), ..Default::default() };
     let start = Instant::now();
     let result = device.CreateComputePipelineState(&desc);
     Ok((result, start.elapsed().as_secs_f64() * 1000.0))
@@ -204,45 +201,60 @@ unsafe fn graphics(device: &ID3D12Device2, root: &ID3D12RootSignature, job: &Job
         })
         .collect();
 
-    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
-    desc.pRootSignature = ManuallyDrop::new(Some(root.clone()));
-    desc.VS = bytecode(&vs);
-    desc.PS = bytecode(&ps);
-    for target in desc.BlendState.RenderTarget.iter_mut() {
-        target.SrcBlend = D3D12_BLEND_ONE;
-        target.DestBlend = D3D12_BLEND_ZERO;
-        target.BlendOp = D3D12_BLEND_OP_ADD;
-        target.SrcBlendAlpha = D3D12_BLEND_ONE;
-        target.DestBlendAlpha = D3D12_BLEND_ZERO;
-        target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        target.LogicOp = D3D12_LOGIC_OP_NOOP;
-        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-    }
-    desc.SampleMask = u32::MAX;
-    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-    desc.RasterizerState.DepthClipEnable = true.into();
+    // Un état ordinaire : pas de mélange, pas de pochoir, profondeur active. Seuls les shaders comptent ici.
+    let target = D3D12_RENDER_TARGET_BLEND_DESC {
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_ZERO,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        ..Default::default()
+    };
     let stencil = D3D12_DEPTH_STENCILOP_DESC {
         StencilFailOp: D3D12_STENCIL_OP_KEEP,
         StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
         StencilPassOp: D3D12_STENCIL_OP_KEEP,
         StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
     };
-    desc.DepthStencilState.DepthEnable = true.into();
-    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
-    desc.DepthStencilState.FrontFace = stencil;
-    desc.DepthStencilState.BackFace = stencil;
-    if !elements.is_empty() {
-        desc.InputLayout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
-    }
-    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    desc.NumRenderTargets = job.rt_formats.len().min(8) as u32;
-    for (slot, format) in desc.RTVFormats.iter_mut().zip(&job.rt_formats) {
+    let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+    for (slot, format) in formats.iter_mut().zip(&job.rt_formats) {
         *slot = DXGI_FORMAT(*format as i32);
     }
-    desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-    desc.SampleDesc = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+    let layout = match elements.len() {
+        0 => D3D12_INPUT_LAYOUT_DESC::default(),
+        count => D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: count as u32 },
+    };
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        VS: bytecode(&vs),
+        PS: bytecode(&ps),
+        BlendState: D3D12_BLEND_DESC { RenderTarget: [target; 8], ..Default::default() },
+        SampleMask: u32::MAX,
+        RasterizerState: D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: true.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+            DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            FrontFace: stencil,
+            BackFace: stencil,
+            ..Default::default()
+        },
+        InputLayout: layout,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: job.rt_formats.len().min(8) as u32,
+        RTVFormats: formats,
+        DSVFormat: DXGI_FORMAT_D32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
 
     let start = Instant::now();
     let result = device.CreateGraphicsPipelineState(&desc);

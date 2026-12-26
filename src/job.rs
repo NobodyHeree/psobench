@@ -11,7 +11,7 @@ pub enum Kind {
 }
 
 /// Un élément de la disposition des sommets, tiré de la signature d'entrée du vertex shader.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Element {
     pub semantic: String,
     pub index: u32,
@@ -34,19 +34,33 @@ pub struct Job {
     /// Valeurs numériques de `DXGI_FORMAT`, une par cible de rendu.
     pub rt_formats: Vec<u32>,
     pub validate: bool,
+    /// Demande à Direct3D de ne rien ranger dans ses caches de shaders pendant ce travail.
     pub disable_cache: bool,
 }
 
+/// Ce que l'enfant a pu constater lui-même. Un plantage ou un blocage, lui, se lit du dehors.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ChildStatus {
+    /// Le pipeline a été créé.
+    Ok,
+    /// Le pilote a rendu une erreur.
+    Refused,
+    /// La carte a été perdue pendant la création.
+    Lost,
+    /// Le pipeline n'a pas pu être tenté : périphérique, signature racine, fichier manquant.
+    #[default]
+    Setup,
+}
+
 /// Réponse de l'enfant, une ligne de JSON sur sa sortie standard.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Outcome {
-    /// `ok`, `refused` (le pilote a rendu une erreur), `lost` (carte perdue)
-    /// ou `setup` (le pipeline n'a pas pu être tenté).
-    pub status: String,
-    /// Durée du seul appel de création du pipeline.
+    pub status: ChildStatus,
+    /// Durée du seul appel de création du pipeline, en millisecondes.
     pub ms: f64,
-    pub hresult: Option<String>,
+    pub hresult: Option<u32>,
     pub message: Option<String>,
-    pub cache_disabled: bool,
+    /// La couche de débogage a-t-elle pu être activée ?
     pub validated: bool,
 }

@@ -45,6 +45,9 @@ pub struct Row {
     pub name: String,
     pub kind: &'static str,
     pub status: Status,
+    /// Le résultat en une chaîne stable, sans temps ni adresse : `ok`, `refused:80070057`,
+    /// `crashed:C0000005:amdxc64.dll`, `hung`... Deux tests se comparent là-dessus.
+    pub signature: String,
     pub ms: Option<f64>,
     pub detail: String,
     /// Le message complet, quand `detail` n'en garde que la première ligne.
@@ -93,6 +96,17 @@ pub fn milliseconds(ms: Option<f64>) -> String {
     }
 }
 
+/// La première ligne non vide d'un message, raccourcie pour tenir dans le tableau.
+pub fn first_line(text: &str) -> String {
+    const LIMIT: usize = 150;
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+    let mut short: String = line.chars().take(LIMIT).collect();
+    if line.chars().count() > LIMIT {
+        short.push('…');
+    }
+    short
+}
+
 pub fn summary(rows: &[Row]) -> String {
     let count = |status: Status| rows.iter().filter(|r| r.status == status).count();
     let mut parts = vec![format!("{} réussi(s)", count(Status::Ok))];
@@ -109,4 +123,56 @@ pub fn summary(rows: &[Row]) -> String {
         }
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(status: Status) -> Row {
+        Row { name: "p".into(), kind: "calcul", status, signature: String::new(), ms: None, detail: String::new(), message: None, job: None }
+    }
+
+    #[test]
+    fn only_crashes_hangs_and_lost_devices_are_driver_faults() {
+        for status in [Status::Crashed, Status::Hung, Status::Lost] {
+            assert!(status.is_driver_fault(), "{status:?}");
+        }
+        for status in [Status::Ok, Status::Refused, Status::Setup, Status::Skipped] {
+            assert!(!status.is_driver_fault(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_summary_names_only_what_happened() {
+        assert_eq!(summary(&[]), "0 réussi(s)");
+        let rows = [row(Status::Ok), row(Status::Ok), row(Status::Crashed), row(Status::Skipped)];
+        assert_eq!(summary(&rows), "2 réussi(s), 1 planté(s), 1 ignoré(s)");
+    }
+
+    #[test]
+    fn times_keep_one_decimal_below_a_hundred_milliseconds() {
+        assert_eq!(milliseconds(Some(6.24)), "6.2 ms");
+        assert_eq!(milliseconds(Some(99.96)), "100.0 ms");
+        assert_eq!(milliseconds(Some(250.4)), "250 ms");
+        assert_eq!(milliseconds(None), "");
+    }
+
+    #[test]
+    fn the_first_line_skips_blank_lines_and_is_cut_at_the_limit() {
+        assert_eq!(first_line("\n\n  erreur ici  \nsuite"), "erreur ici");
+        assert_eq!(first_line(""), "");
+        let long = "é".repeat(200);
+        let short = first_line(&long);
+        assert_eq!(short.chars().count(), 151);
+        assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn known_codes_have_names() {
+        assert_eq!(hresult_name(0x8007_0057), Some("E_INVALIDARG"));
+        assert_eq!(hresult_name(0x1234_5678), None);
+        assert_eq!(exception_name(0xC000_0005), Some("violation d'accès"));
+        assert_eq!(exception_name(1), None);
+    }
 }

@@ -118,8 +118,8 @@ impl Dxc {
         // SAFETY: `name` est une chaîne large terminée par zéro ; `DxcCreateInstance` a la signature
         // déclarée par dxcapi.h, et chaque pointeur rendu est une interface dont nous prenons la référence.
         unsafe {
-            let module = LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH)
-                .map_err(|e| format!("{} : {e}", path.display()))?;
+            let module =
+                LoadLibraryExW(PCWSTR(name.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| format!("{} : {e}", path.display()))?;
             let Some(entry) = GetProcAddress(module, s!("DxcCreateInstance")) else {
                 return Err(format!("{} n'exporte pas DxcCreateInstance", path.display()));
             };

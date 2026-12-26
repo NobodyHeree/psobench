@@ -15,6 +15,71 @@ Quand un jeu ou un moteur plante pendant la compilation des shaders, le plantage
 
 Le dossier de sortie garde le DXIL, la signature racine et un fichier `job.json` par pipeline. Un pipeline fautif se rejoue seul, ce qui fait un cas minimal à joindre à un rapport de bug.
 
+## Premier essai
+
+Il faut Windows avec Direct3D 12, [Rust](https://rustup.rs) et git. Une carte graphique n'est pas indispensable : le rendu logiciel de Microsoft, présent sur toute machine Windows, se teste comme une autre carte.
+
+```
+git clone https://github.com/NobodyHeree/psobench
+cd psobench
+```
+
+Le compilateur de shaders de Microsoft, `dxc`, ne vient pas avec le dépôt. Télécharge `dxc_2026_11_26.zip` dans la publication `v1.10.2611` de `microsoft/DirectXShaderCompiler`, et extrais-le dans `tools\dxc` : tu dois obtenir `tools\dxc\bin\x64\dxcompiler.dll`. C'est la version sur laquelle les tests tournent. Avec l'outil `gh`, en PowerShell :
+
+```
+gh release download v1.10.2611 --repo microsoft/DirectXShaderCompiler --pattern dxc_2026_11_26.zip --dir $env:TEMP
+Expand-Archive $env:TEMP\dxc_2026_11_26.zip -DestinationPath tools\dxc
+```
+
+Puis compile, liste les cartes et lance le banc sur les shaders d'exemple :
+
+```
+cargo build --release
+target\release\psobench.exe list
+target\release\psobench.exe run shaders
+```
+
+`list` donne les cartes et leur pilote :
+
+```
+ 0  AMD Radeon RX 7900 XTX  [AMD 1002:744C]  24 Go  pilote 32.0.32031.5009
+ 1  AMD Radeon(TM) Graphics  [AMD 1002:164E]  0 Go  pilote 32.0.21045.35002
+ 2  Microsoft Basic Render Driver  [Microsoft 1414:008C]  0 Go  pilote 10.0.26100.10248  (logicielle)
+```
+
+`run` teste la première de la liste, sauf demande contraire (`--adapter 2`, ou `--adapter "Basic Render"`) :
+
+```
+Carte   : AMD Radeon RX 7900 XTX [1002:744C], pilote 32.0.32031.5009
+dxc     : 1.10 (tools\dxc\bin\x64\dxcompiler.dll)
+Dossier : shaders (6 pipeline(s), Shader Model 6.6)
+
+  pipeline    type       résultat          temps  détail
+  boucles     calcul     réussi          14.6 ms
+  indexation  graphique  réussi           8.5 ms  vertex shader généré
+  rayons      calcul     réussi          57.9 ms
+  tas_direct  calcul     réussi           6.4 ms
+  triangle    graphique  réussi          10.2 ms
+  vagues      calcul     réussi           6.9 ms
+
+Bilan : 6 réussi(s)
+Cache contourné : les points d'entrée portent le suffixe _0445dbe5, le pilote ne les a donc jamais vus.
+Rapport : psobench-out\rapport.json
+```
+
+Une ligne par pipeline. Le temps est celui du seul appel qui crée le pipeline, c'est-à-dire le temps que le pilote met à compiler.
+
+Quand un pipeline fait planter le pilote, sa ligne le dit, les autres pipelines sont testés quand même, et le code de sortie vaut 1 :
+
+```
+  vagues      calcul     PLANTÉ                   0xC0000005 (violation d'accès) dans psobench.exe+0x569DD
+
+Bilan : 5 réussi(s), 1 planté(s)
+Rejouer vagues : psobench --child "C:\code\psobench\psobench-out\vagues\job.json"
+```
+
+Ce plantage est simulé (voir « Vérifier le banc lui-même »), d'où `psobench.exe` comme module fautif. Avec un vrai défaut du pilote, on lit à cet endroit le nom de sa DLL.
+
 ## Utilisation
 
 ```
@@ -143,15 +208,70 @@ Tous les pipelines doivent sortir PLANTÉ, puis BLOQUÉ. Avec `crash-if:TEXTE` o
 $env:PSOBENCH_SIMULATE = "crash-if:WavePrefixSum"; psobench reduce shaders\vagues.cs.hlsl
 ```
 
+## Comment c'est fait
+
+psobench est un seul programme qui joue deux rôles.
+
+Lancé normalement, il est le **parent**. Il lit les shaders, les compile avec `dxc` et prépare chaque pipeline. Il ne crée jamais de périphérique Direct3D 12 : le compilateur du pilote ne tourne donc pas dans ce processus. S'il plante ou se bloque, le parent est toujours là pour le constater.
+
+Relancé par le parent avec `--child`, il est l'**enfant**. Il ouvre la carte, crée un seul pipeline, répond et s'arrête. C'est le seul endroit où le pilote compile.
+
+Pour chaque pipeline, `run` enchaîne ces étapes :
+
+1. Le parent compile les shaders en DXIL avec `dxc`, et demande à `dxc` ce qu'ils déclarent : ressources, entrées, sorties.
+2. Il en déduit la signature racine, la disposition des sommets et les formats des cibles de rendu, puis écrit le tout dans le dossier du pipeline : les fichiers `.dxil`, `racine.bin` et `job.json`.
+3. Il lance `psobench --child job.json` et attend, pas plus longtemps que le délai.
+4. L'enfant crée le périphérique sur la carte demandée, puis le pipeline. Il chronomètre ce seul appel et répond par une ligne de JSON.
+5. Le parent classe ce qu'il a vu :
+
+| Ce que le parent observe | Résultat |
+| --- | --- |
+| L'enfant répond que le pipeline est créé | réussi |
+| L'enfant répond avec une erreur du pilote | refusé, ou CARTE PERDUE si le périphérique a été retiré |
+| L'enfant meurt avec un code d'exception | PLANTÉ |
+| Aucune réponse avant le délai : le parent arrête l'enfant | BLOQUÉ |
+| L'enfant n'a pas pu aller jusqu'au pipeline | non tenté |
+
+Un enfant qui plante écrit, juste avant de mourir, le code de l'exception et le module où elle s'est produite. C'est ce qui permet au rapport de nommer la DLL du pilote.
+
+Tout ce dont l'enfant a besoin tient dans le dossier du pipeline. Rejouer un cas ne recompile rien, et se fait sans le reste du banc :
+
+```
+psobench --child psobench-out\vagues\job.json
+```
+
+La réponse est la ligne de JSON que le parent lit d'habitude. Un pipeline qui a déjà réussi sort en général du cache du pilote à ce second passage, en moins d'une milliseconde.
+
+`reduce` répète ces mêmes étapes à chaque essai, sur une source de plus en plus courte. `import` ne fait que lire et compiler avec `dxc` : il ne touche pas à la carte.
+
+Le code suit ce découpage :
+
+| Fichier | Rôle |
+| --- | --- |
+| `src/main.rs` | Arguments, commandes `list` et `run`, rapport JSON |
+| `src/adapters.rs` | Liste des cartes vues par DXGI, choix de la carte à tester |
+| `src/plan.rs` | Du dossier aux pipelines : regroupement des fichiers, compilation, vertex shader généré, disposition des sommets |
+| `src/dxc.rs` | Chargement de `dxcompiler.dll`, compilation, préprocesseur, réflexion |
+| `src/rootsig.rs` | Signature racine déduite des ressources que les shaders déclarent |
+| `src/job.rs` | Ce que le parent écrit pour l'enfant, et ce que l'enfant répond |
+| `src/runner.rs` | Lancement de l'enfant, délai, classement du résultat |
+| `src/child.rs` | Le processus enfant : création du pipeline, capture d'un plantage |
+| `src/report.rs` | Statuts, affichage des lignes, signature d'un résultat |
+| `src/reduce.rs` | Commande `reduce` |
+| `src/hlsl.rs` | Lecture légère du HLSL pour `import` : points d'entrée, fonctions inutiles |
+| `src/import.rs` | Commande `import` |
+| `tests/banc.rs` | Tests d'intégration, sur le rendu logiciel |
+| `shaders/` | Les shaders d'exemple |
+
 ## Compiler
 
-Il faut Rust et `dxcompiler.dll`.
+Il faut Rust et `dxcompiler.dll`. La marche à suivre complète est dans « Premier essai ».
 
 ```
 cargo build --release
 ```
 
-psobench cherche `dxcompiler.dll` à côté du programme, dans `tools\dxc\bin\x64`, puis dans le SDK Windows. La version officielle se trouve dans les publications de `microsoft/DirectXShaderCompiler`.
+psobench cherche `dxcompiler.dll` dans le dossier courant et à côté du programme, puis dans leur sous-dossier `tools\dxc\bin\x64`, puis dans le SDK Windows. L'option `--dxc` ou la variable `PSOBENCH_DXC` désignent un autre dossier. La version officielle se trouve dans les publications de `microsoft/DirectXShaderCompiler`.
 
 Avec la chaîne Rust GNU (`x86_64-pc-windows-gnu`), il faut aussi `dlltool` et `as` dans le PATH : ils viennent avec n'importe quel MinGW, celui de Strawberry Perl par exemple. La chaîne MSVC n'a besoin de rien de plus.
 

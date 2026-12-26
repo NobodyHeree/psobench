@@ -52,18 +52,19 @@ target\release\psobench.exe run shaders
 ```
 Carte   : AMD Radeon RX 7900 XTX [1002:744C], pilote 32.0.32031.5009
 dxc     : 1.10 (tools\dxc\bin\x64\dxcompiler.dll)
-Dossier : shaders (6 pipeline(s), Shader Model 6.6)
+Dossier : shaders (7 pipeline(s), Shader Model 6.6)
 
   pipeline    type       résultat          temps  détail
-  boucles     calcul     réussi          14.6 ms
-  indexation  graphique  réussi           8.5 ms  vertex shader généré
-  rayons      calcul     réussi          57.9 ms
-  tas_direct  calcul     réussi           6.4 ms
-  triangle    graphique  réussi          10.2 ms
-  vagues      calcul     réussi           6.9 ms
+  boucles     calcul     réussi          13.0 ms
+  indexation  graphique  réussi           8.1 ms  vertex shader généré
+  maillage    maillage   réussi          18.8 ms  pixel shader généré
+  rayons      calcul     réussi          57.5 ms
+  tas_direct  calcul     réussi           6.2 ms
+  triangle    graphique  réussi          10.0 ms
+  vagues      calcul     réussi           6.7 ms
 
-Bilan : 6 réussi(s)
-Cache contourné : les points d'entrée portent le suffixe _0445dbe5, le pilote ne les a donc jamais vus.
+Bilan : 7 réussi(s)
+Cache contourné : les points d'entrée portent le suffixe _f094f97e, le pilote ne les a donc jamais vus.
 Rapport : psobench-out\rapport.json
 ```
 
@@ -74,7 +75,7 @@ Quand un pipeline fait planter le pilote, sa ligne le dit, les autres pipelines 
 ```
   vagues      calcul     PLANTÉ                   0xC0000005 (violation d'accès) dans psobench.exe+0x569DD
 
-Bilan : 5 réussi(s), 1 planté(s)
+Bilan : 6 réussi(s), 1 planté(s)
 Rejouer vagues : psobench --child "C:\code\psobench\psobench-out\vagues\job.json"
 ```
 
@@ -120,6 +121,9 @@ Par défaut, psobench ajoute donc un suffixe différent à chaque lancement au n
 | `nom.vs.hlsl` et `nom.ps.hlsl` | graphique |
 | `nom.ps.hlsl` seul | graphique, avec un vertex shader généré d'après les entrées du pixel shader |
 | `nom.vs.hlsl` seul | graphique, profondeur seule, s'il sort une `SV_Position` |
+| `nom.mesh.hlsl` et `nom.ps.hlsl` | maillage |
+| `nom.mesh.hlsl` seul | maillage, avec un pixel shader généré d'après les sorties du mesh shader |
+| `nom.as.hlsl`, à côté de `nom.mesh.hlsl` | le même pipeline de maillage, précédé de son étape d'amplification |
 
 Le point d'entrée est `main`. Une ligne de commentaire en tête de fichier change les réglages d'un shader :
 
@@ -130,6 +134,19 @@ Le point d'entrée est `main`. Une ligne de commentaire en tête de fichier chan
 La signature racine, la disposition des sommets et les formats des cibles de rendu sont déduits des shaders eux-mêmes. Il n'y a rien à déclarer.
 
 Le vertex shader généré reprend les entrées du pixel shader une à une : même sémantique, même registre, même précision (`min16float` compris), distances de découpe comprises. Il est gardé dans le dossier de sortie, sous le nom `vs_genere.hlsl`.
+
+### Mesh shaders
+
+Un mesh shader se compile avec le profil `ms_6_x`, son étape d'amplification avec `as_6_x` : il faut le Shader Model 6.5 au moins, ce que le réglage par défaut (6.6) couvre. Un pipeline de maillage n'a ni vertex shader ni disposition de sommets. Direct3D 12 ne le décrit pas par la structure habituelle mais par un flux de sous-objets, passé à `CreatePipelineState` : c'est ce que psobench écrit.
+
+Un mesh shader seul reçoit un pixel shader généré, qui lit tout ce que le mesh shader sort par sommet, pour que le pilote n'ait rien à écarter. Il est gardé sous le nom `ps_genere.hlsl`. Deux cas à part :
+
+- un mesh shader qui ne sort qu'une position n'a rien qu'un pixel shader lirait. Le pipeline est alors créé sans pixel shader ni cible de rendu, pour la profondeur seule, comme une passe d'ombre ;
+- si les sorties ne se laissent pas relire telles quelles, le pixel shader généré n'a pas d'entrée, et le détail le dit.
+
+Avec un vrai `nom.ps.hlsl`, psobench vérifie que le mesh shader l'alimente : ses sorties par sommet se lient au registre près, comme celles d'un vertex shader, et ses sorties par primitive (`out primitives`) par leur sémantique.
+
+Un même `nom.ps.hlsl` peut servir un `nom.vs.hlsl` et un `nom.mesh.hlsl` : les deux pipelines s'appellent alors `nom.vs` et `nom.mesh`. Un `nom.as.hlsl` sans mesh shader du même nom est signalé et laissé de côté. Sur une carte qui ne connaît pas les mesh shaders, le pipeline sort « non tenté ».
 
 ## Importer les shaders d'un autre projet
 
@@ -143,21 +160,23 @@ psobench run corpus
 Pour chaque fichier `.hlsl` du dossier source, sous-dossiers compris :
 
 1. `dxc` déroule le fichier avec son préprocesseur. Les `#include` et les macros disparaissent : il reste un texte autonome, celui que le compilateur voit vraiment.
-2. psobench y cherche les points d'entrée. Les attributs décident d'abord (`[shader("...")]`, `[numthreads]`, `[outputtopology]`), puis les sémantiques (une sortie `SV_Target` fait un pixel shader, une sortie `SV_Position` un vertex shader), puis le nom de la fonction ou du fichier (`VSMain`, `fooPS.hlsl`). Une fonction appelée par une autre n'est jamais un point d'entrée, et un fichier qui a un `main` n'a que lui.
+2. psobench y cherche les points d'entrée. Les attributs décident d'abord (`[shader("...")]`, `[numthreads]`, `[outputtopology]` pour un mesh shader, un appel à `DispatchMesh` pour une étape d'amplification), puis les sémantiques (une sortie `SV_Target` fait un pixel shader, une sortie `SV_Position` un vertex shader), puis le nom de la fonction ou du fichier (`VSMain`, `fooPS.hlsl`). Une fonction appelée par une autre n'est jamais un point d'entrée, et un fichier qui a un `main` n'a que lui.
 3. Chaque point d'entrée est écrit dans son propre fichier, sans les fonctions qu'il n'atteint pas, et compilé une fois pour vérifier qu'il tient debout.
 
-Les fichiers reçoivent un nom court et unique, tiré du fichier d'origine et du point d'entrée. Un vertex shader et un pixel shader vont ensemble quand ils viennent du même fichier, ou de deux fichiers voisins nommés `fooVS.hlsl` et `fooPS.hlsl`, et seulement si les sorties de l'un couvrent les entrées de l'autre. La première ligne dit d'où vient le texte, précédée d'une ligne `// psobench:` quand le point d'entrée n'est pas `main`.
+Les fichiers reçoivent un nom court et unique, tiré du fichier d'origine et du point d'entrée. Un vertex shader et un pixel shader vont ensemble quand ils viennent du même fichier, ou de deux fichiers voisins nommés `fooVS.hlsl` et `fooPS.hlsl`, et seulement si les sorties de l'un couvrent les entrées de l'autre. Un mesh shader prend de la même façon le pixel shader qu'il alimente (`fooMS.hlsl` et `fooPS.hlsl`), et l'étape d'amplification voisine (`fooAS.hlsl`) s'il attend une charge (`payload`). Une étape d'amplification qu'aucun mesh shader ne suit n'est pas écrite. La première ligne dit d'où vient le texte, précédée d'une ligne `// psobench:` quand le point d'entrée n'est pas `main`.
 
 Quand un en-tête reste introuvable, parce que le projet d'origine réglait ce chemin dans son système de construction, psobench le cherche par son nom dans le dossier source, au plus près du fichier qui le demande. `--include` ajoute un dossier à la main, `--define` une macro : un projet qui tire dix variantes d'un même fichier s'importe en dix passes, vers dix dossiers.
 
-Le bilan dit ce qui a été laissé de côté, et pourquoi : étape que psobench ne teste pas encore (géométrie, tessellation, mesh, lancer de rayons, et les vertex shaders sans position qui les alimentent), fichier sans point d'entrée, refus de `dxc`. Le détail complet va dans `import.json`, dans le dossier de destination. La destination doit être vide, ou remplie par un import précédent, dont les fichiers sont alors remplacés.
+Le bilan dit ce qui a été laissé de côté, et pourquoi : étape que psobench ne teste pas encore (géométrie, tessellation, lancer de rayons, et les vertex shaders sans position qui les alimentent), fichier sans point d'entrée, refus de `dxc`. Le détail complet va dans `import.json`, dans le dossier de destination. La destination doit être vide, ou remplie par un import précédent, dont les fichiers sont alors remplacés.
 
 Mesuré sur deux projets libres, avec une Radeon RX 7900 XTX :
 
 | Source | Fichiers | Shaders importés | Pipelines | Créés par le pilote |
 | --- | --- | --- | --- | --- |
-| `turanszkij/WickedEngine`, dossier `WickedEngine/shaders` | 319 | 305 | 283 | 283 |
-| `microsoft/DirectX-Graphics-Samples` | 376 | 382 | 309 | 309 |
+| `turanszkij/WickedEngine`, dossier `WickedEngine/shaders` | 319 | 314 | 290 | 290 |
+| `microsoft/DirectX-Graphics-Samples` | 376 | 391 | 312 | 312 |
+
+Dont 8 pipelines de maillage pour le premier et 7 pour le second, où figurent les quatre exemples `D3D12MeshShaders` de Microsoft. Le rendu logiciel de Microsoft crée lui aussi ces 602 pipelines.
 
 Les fichiers importés restent l'œuvre de leurs auteurs, et sous leur licence. Le préprocesseur retire les commentaires, donc aussi les en-têtes de licence : garde un corpus importé pour toi, ou vérifie la licence d'origine avant de le publier.
 
@@ -170,7 +189,7 @@ Les fichiers importés restent l'œuvre de leurs auteurs, et sous leur licence. 
 | PLANTÉ | Le processus est mort pendant la création. C'est un bug du pilote. |
 | BLOQUÉ | Aucune réponse dans le délai. |
 | CARTE PERDUE | Le pilote a réinitialisé la carte. |
-| non tenté | Le périphérique ou la signature racine n'ont pas pu être créés. |
+| non tenté | Le périphérique ou la signature racine n'ont pas pu être créés, ou la carte ne connaît pas les mesh shaders. |
 | ignoré | Erreur HLSL, ou cas que psobench ne sait pas encore préparer. |
 
 Le rapport complet est écrit dans `psobench-out/rapport.json`, avec la carte, la version du pilote et celle de `dxc`. Deux rapports faits avec deux pilotes différents se comparent ligne à ligne.
@@ -191,7 +210,7 @@ Le défaut à garder est celui du premier essai : même résultat, même code d'
 
 Le résultat va dans `psobench-out\reduit`, avec les autres étapes du pipeline telles quelles : ce dossier se relit avec `psobench run`, et se joint à un rapport de bug. Sur les exemples, un shader de 59 lignes dont le défaut tenait à un appel de fonction est ramené à 15 lignes en 138 essais, dont 24 seulement vont jusqu'à la carte : une source amputée compile rarement, et `dxc` l'écarte avant.
 
-Pour un fichier `.vs.hlsl` ou `.ps.hlsl` qui va par paire, seul le fichier donné est réduit. Une ligne de réglages `// psobench:` n'est jamais retirée.
+Quand un pipeline compte plusieurs étapes (vertex et pixel, ou amplification, mesh et pixel), seul le fichier donné est réduit. Une ligne de réglages `// psobench:` n'est jamais retirée.
 
 ## Vérifier le banc lui-même
 
@@ -221,7 +240,7 @@ Pour chaque pipeline, `run` enchaîne ces étapes :
 1. Le parent compile les shaders en DXIL avec `dxc`, et demande à `dxc` ce qu'ils déclarent : ressources, entrées, sorties.
 2. Il en déduit la signature racine, la disposition des sommets et les formats des cibles de rendu, puis écrit le tout dans le dossier du pipeline : les fichiers `.dxil`, `racine.bin` et `job.json`.
 3. Il lance `psobench --child job.json` et attend, pas plus longtemps que le délai.
-4. L'enfant crée le périphérique sur la carte demandée, puis le pipeline. Il chronomètre ce seul appel et répond par une ligne de JSON.
+4. L'enfant crée le périphérique sur la carte demandée, puis le pipeline : `CreateComputePipelineState`, `CreateGraphicsPipelineState`, ou `CreatePipelineState` et son flux de sous-objets pour un pipeline de maillage. Il chronomètre ce seul appel et répond par une ligne de JSON.
 5. Le parent classe ce qu'il a vu :
 
 | Ce que le parent observe | Résultat |
@@ -250,12 +269,12 @@ Le code suit ce découpage :
 | --- | --- |
 | `src/main.rs` | Arguments, commandes `list` et `run`, rapport JSON |
 | `src/adapters.rs` | Liste des cartes vues par DXGI, choix de la carte à tester |
-| `src/plan.rs` | Du dossier aux pipelines : regroupement des fichiers, compilation, vertex shader généré, disposition des sommets |
+| `src/plan.rs` | Du dossier aux pipelines : regroupement des fichiers, compilation, vertex shader ou pixel shader généré, disposition des sommets |
 | `src/dxc.rs` | Chargement de `dxcompiler.dll`, compilation, préprocesseur, réflexion |
 | `src/rootsig.rs` | Signature racine déduite des ressources que les shaders déclarent |
 | `src/job.rs` | Ce que le parent écrit pour l'enfant, et ce que l'enfant répond |
 | `src/runner.rs` | Lancement de l'enfant, délai, classement du résultat |
-| `src/child.rs` | Le processus enfant : création du pipeline, capture d'un plantage |
+| `src/child.rs` | Le processus enfant : création du pipeline, flux de sous-objets d'un pipeline de maillage, capture d'un plantage |
 | `src/report.rs` | Statuts, affichage des lignes, signature d'un résultat |
 | `src/reduce.rs` | Commande `reduce` |
 | `src/hlsl.rs` | Lecture légère du HLSL pour `import` : points d'entrée, fonctions inutiles |
@@ -281,13 +300,14 @@ Avec la chaîne Rust GNU (`x86_64-pc-windows-gnu`), il faut aussi `dlltool` et `
 cargo test
 ```
 
-Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des shaders, signature racine, classement des résultats, algorithme de réduction, lecture du HLSL pour l'import. Les tests d'intégration lancent le programme entier sur le rendu logiciel de Microsoft, présent sur toute machine Windows : ils passent donc sans carte graphique. L'un d'eux importe un petit projet écrit pour l'occasion, puis passe le résultat au banc.
+Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des shaders, signature racine, classement des résultats, algorithme de réduction, lecture du HLSL pour l'import. Les tests d'intégration lancent le programme entier sur le rendu logiciel de Microsoft, présent sur toute machine Windows : ils passent donc sans carte graphique. L'un d'eux importe un petit projet écrit pour l'occasion, puis passe le résultat au banc. Les pipelines de maillage y sont créés pour de bon quand ce rendu logiciel connaît les mesh shaders ; sur une version trop ancienne, les tests vérifient que le banc le dit et passe au pipeline suivant.
 
 À chaque pull request, GitHub Actions rejoue `cargo fmt --check`, `cargo clippy` et ces tests sur une machine Windows, avec la chaîne MSVC et la version de DXC épinglée dans `.github/workflows/ci.yml`.
 
 ## Limites
 
-- Pipelines de calcul et paires vertex/pixel seulement. Pas encore de mesh shaders, de tessellation ni de pipelines de lancer de rayons (`RayQuery` dans un shader ordinaire fonctionne).
+- Pipelines de calcul, paires vertex/pixel et pipelines de maillage (mesh shader, avec ou sans étape d'amplification). Pas encore de shaders de géométrie, de tessellation ni de pipelines de lancer de rayons (`RayQuery` dans un shader ordinaire fonctionne).
+- Le pixel shader généré pour un mesh shader lit ses sorties par sommet, pas ses sorties par primitive : celles-ci ne sont lues que par un vrai `nom.ps.hlsl`.
 - Un pipeline créé avec succès n'a pas été exécuté : psobench teste le compilateur du pilote, pas l'image produite.
 - Chaque lancement ajoute ses shaders au cache du pilote, sous des noms qui ne resserviront pas. Les pilotes bornent la taille de ce cache et le purgent eux-mêmes.
 - L'import reconnaît les points d'entrée d'après le texte, sans compiler chaque fonction à l'essai. Un point d'entrée qu'aucun attribut, aucune sémantique et aucun nom ne désigne lui échappe, et le fichier figure alors dans le bilan comme sans point d'entrée.

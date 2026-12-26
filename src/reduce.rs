@@ -174,7 +174,7 @@ pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String>
     let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (pipelines, _) = plan::discover(dir)?;
     let (mut pipeline, stage) = pipeline_of(pipelines, file)
-        .ok_or_else(|| format!("{} n'est pas un shader reconnu (nomme-le .cs.hlsl, .vs.hlsl ou .ps.hlsl)", file.display()))?;
+        .ok_or_else(|| format!("{} n'est pas un shader reconnu (nomme-le .cs.hlsl, .vs.hlsl, .ps.hlsl, .mesh.hlsl ou .as.hlsl)", file.display()))?;
     std::fs::create_dir_all(&options.out).map_err(|e| format!("{} : {e}", options.out.display()))?;
 
     session.describe();

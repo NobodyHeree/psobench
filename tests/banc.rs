@@ -46,6 +46,12 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+/// Un rendu logiciel ancien ne connaît pas les mesh shaders. Le banc le dit alors et passe au
+/// pipeline suivant : sur une telle machine, c'est ce que ces tests vérifient.
+fn created_or_unsupported(row: &str) -> bool {
+    row.contains("réussi") || (row.contains("non tenté") && row.contains("ne prend pas en charge les mesh shaders"))
+}
+
 const SIMPLE: &str = "RWStructuredBuffer<uint> Sortie : register(u0);\n[numthreads(1, 1, 1)]\nvoid main(uint3 id : SV_DispatchThreadID)\n{\n    Sortie[id.x] = id.x;\n}\n";
 
 #[test]
@@ -55,10 +61,12 @@ fn the_examples_are_tried_one_by_one_and_reported() {
     assert_eq!(run.code, 0, "{}", run.text);
     assert!(run.row("triangle").contains("réussi"), "{}", run.text);
     assert!(run.row("vagues").contains("réussi"), "{}", run.text);
+    let mesh = run.row("maillage");
+    assert!(mesh.contains("maillage   ") && created_or_unsupported(mesh), "{}", run.text);
 
     let report: serde_json::Value = serde_json::from_slice(&fs::read(out.join("rapport.json")).unwrap()).unwrap();
     let results = report["results"].as_array().unwrap();
-    assert_eq!(results.len(), 6);
+    assert_eq!(results.len(), 7);
     assert!(results.iter().any(|r| r["name"] == "triangle" && r["signature"] == "ok"));
     assert!(report["entry_salt"].is_string(), "le cache est contourné par défaut");
     assert!(out.join("triangle").join("job.json").is_file(), "de quoi rejouer chaque pipeline");
@@ -203,7 +211,14 @@ fn foreign_project(root: &Path) {
             "Mesh/TriangleMS.hlsl",
             "struct Sommet { float4 position : SV_Position; };\n\
              [outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\n\
-             void main(out vertices Sommet sommets[3], out indices uint3 triangles[1])\n{\n    SetMeshOutputCounts(3, 1);\n}\n",
+             void main(uint fil : SV_GroupThreadID, out vertices Sommet sommets[3], out indices uint3 triangles[1])\n{\n\
+             \x20   SetMeshOutputCounts(3, 1);\n    sommets[fil].position = float4(fil, 0, 0, 1);\n    triangles[0] = uint3(0, 1, 2);\n}\n",
+        ),
+        (
+            "Geo/PointsGS.hlsl",
+            "struct Sommet { float4 position : SV_Position; };\n\
+             [maxvertexcount(3)]\n\
+             void main(point Sommet entree[1], inout TriangleStream<Sommet> sortie)\n{\n    sortie.Append(entree[0]);\n}\n",
         ),
         ("Casse/Perdu.hlsl", "#include \"nulle_part.hlsli\"\nvoid main() {}\n"),
         ("Common/Aides.hlsl", "float Moitie(float x) { return x * 0.5; }\n"),
@@ -223,8 +238,12 @@ fn import_turns_a_foreign_project_into_pipelines_that_run() {
 
     let import = psobench(&["import", text(&source), text(&destination)], None);
     assert_eq!(import.code, 0, "{}", import.text);
-    assert!(import.text.contains("Importés : 4 shader(s) en 3 pipeline(s) (2 calcul, 1 vertex, 1 pixel)"), "{}", import.text);
-    assert!(import.text.contains("étape pas encore prise en charge (mesh 1)"), "{}", import.text);
+    assert!(
+        import.text.contains("Importés : 5 shader(s) en 4 pipeline(s) (2 calcul, 1 vertex, 1 pixel, 1 mesh, 0 amplification)"),
+        "{}",
+        import.text
+    );
+    assert!(import.text.contains("étape pas encore prise en charge (géométrie 1)"), "{}", import.text);
     assert!(import.text.contains("nulle_part.hlsli"), "{}", import.text);
     assert!(import.text.contains("Note     : 2 fichier(s)"), "{}", import.text);
 
@@ -239,18 +258,22 @@ fn import_turns_a_foreign_project_into_pipelines_that_run() {
     assert!(blur.contains("[numthreads(8, 8, 1)]") && blur.contains("Carre(2.0)"), "{blur}");
     assert!(!blur.contains("#include") && !blur.contains("GAIN") && !blur.contains("Inutile"), "{blur}");
     assert!(!read("BlurRapideCS.cs.hlsl").contains("Carre"), "la variante ne garde pas ce qu'elle n'utilise plus");
+    assert!(read("TriangleMS.mesh.hlsl").contains("SetMeshOutputCounts(3, 1);"));
 
     let report: serde_json::Value = serde_json::from_slice(&fs::read(destination.join("import.json")).unwrap()).unwrap();
     let reasons: Vec<(&str, &str)> =
         report["skipped"].as_array().unwrap().iter().map(|s| (s["source"].as_str().unwrap(), s["reason"].as_str().unwrap())).collect();
-    assert_eq!(reasons, [("Casse/Perdu.hlsl", "preprocess"), ("Common/Aides.hlsl", "no_entry"), ("Mesh/TriangleMS.hlsl", "unsupported_stage")]);
+    assert_eq!(reasons, [("Casse/Perdu.hlsl", "preprocess"), ("Common/Aides.hlsl", "no_entry"), ("Geo/PointsGS.hlsl", "unsupported_stage")]);
 
     // Ce que l'import a écrit, `run` le lit tel quel.
     let out = folder("import-banc");
     let run = psobench(&["run", text(&destination), "--adapter", SOFTWARE, "--out", text(&out)], None);
     assert_eq!(run.code, 0, "{}", run.text);
-    assert!(run.text.contains("Bilan : 3 réussi(s)"), "{}", run.text);
+    for pipeline in ["BlurCS", "BlurRapideCS", "shaders"] {
+        assert!(run.row(pipeline).contains("réussi"), "{}", run.text);
+    }
     assert!(!run.row("shaders").contains("généré"), "un vrai vertex shader accompagne le pixel shader : {}", run.text);
+    assert!(created_or_unsupported(run.row("TriangleMS")), "{}", run.text);
 }
 
 #[test]
@@ -274,4 +297,77 @@ fn import_replaces_what_it_wrote_and_touches_nothing_else() {
     assert_eq!(refused.code, 2, "{}", refused.text);
     assert!(refused.text.contains("n'est pas vide"), "{}", refused.text);
     assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
+}
+
+/// Un mesh shader d'un triangle, avec une sortie par sommet et une sortie par primitive.
+/// `inputs` : ce qui précède ses sorties dans la liste de ses paramètres.
+fn mesh_shader(inputs: &str) -> String {
+    format!(
+        "struct Sommet {{ float4 position : SV_Position; float2 uv : TEXCOORD0; }};\n\
+         struct Face {{ float3 teinte : COLOR0; }};\n\
+         struct Charge {{ uint dalle; }};\n\
+         [outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\n\
+         void main({inputs}out vertices Sommet sommets[3], out indices uint3 triangles[1], out primitives Face faces[1])\n{{\n\
+         \x20   SetMeshOutputCounts(3, 1);\n\
+         \x20   for (uint i = 0; i < 3; i++)\n    {{\n        sommets[i].position = float4(i, 0, 0, 1);\n        sommets[i].uv = i;\n    }}\n\
+         \x20   triangles[0] = uint3(0, 1, 2);\n    faces[0].teinte = 1;\n}}\n"
+    )
+}
+
+#[test]
+fn a_mesh_pipeline_takes_its_amplification_stage_and_a_real_or_generated_pixel_shader() {
+    const AMPLIFICATION: &str =
+        "struct Charge { uint dalle; };\n[numthreads(1, 1, 1)]\nvoid main()\n{\n    Charge charge;\n    charge.dalle = 3;\n    DispatchMesh(1, 1, 1, charge);\n}\n";
+    let shaders = folder("maillage-shaders");
+    let write = |name: &str, text: &str| fs::write(shaders.join(name), text).unwrap();
+    write("seul.mesh.hlsl", &mesh_shader(""));
+    // Ce pixel shader lit une sortie par sommet et une sortie par primitive.
+    write("paire.mesh.hlsl", &mesh_shader(""));
+    write("paire.ps.hlsl", "float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0, float3 teinte : COLOR0) : SV_Target\n{\n    return float4(teinte * uv.x, 1);\n}\n");
+    // Celui-ci demande une entrée que le mesh shader ne sort pas.
+    write("delie.mesh.hlsl", &mesh_shader(""));
+    write("delie.ps.hlsl", "float4 main(float4 p : SV_Position, float3 n : NORMAL) : SV_Target\n{\n    return float4(n, 1);\n}\n");
+    write("lance.as.hlsl", AMPLIFICATION);
+    write("lance.mesh.hlsl", &mesh_shader("in payload Charge charge, "));
+    write("orpheline.as.hlsl", AMPLIFICATION);
+    // Une position et rien d'autre : une passe d'ombre.
+    const SHADOW: &str = "[outputtopology(\"triangle\")]\n[numthreads(3, 1, 1)]\n\
+        void main(uint fil : SV_GroupThreadID, out vertices float4 sommets[3] : SV_Position, out indices uint3 triangles[1])\n{\n\
+        \x20   SetMeshOutputCounts(3, 1);\n    sommets[fil] = float4(fil, 0, 0, 1);\n    triangles[0] = uint3(0, 1, 2);\n}\n";
+    write("ombre.mesh.hlsl", SHADOW);
+
+    let out = folder("maillage");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.text.contains("orpheline.as.hlsl : une étape d'amplification attend un mesh shader"), "{}", run.text);
+    assert!(run.text.contains("(5 pipeline(s)"), "{}", run.text);
+
+    // Tout est préparé avant la carte, qu'elle connaisse ou non les mesh shaders.
+    let generated = fs::read_to_string(out.join("seul").join("ps_genere.hlsl")).unwrap();
+    assert!(generated.contains("float2 v1 : TEXCOORD0;") && !generated.contains("COLOR"), "les sorties par sommet, elles seules : {generated}");
+    assert!(!out.join("paire").join("ps_genere.hlsl").exists());
+    for file in ["as.dxil", "ms.dxil", "ps.dxil", "racine.bin"] {
+        assert!(out.join("lance").join(file).is_file(), "{file}");
+    }
+    let job = |pipeline: &str| -> serde_json::Value { serde_json::from_slice(&fs::read(out.join(pipeline).join("job.json")).unwrap()).unwrap() };
+    assert_eq!(job("lance")["kind"], "mesh");
+    assert!(job("lance")["ps"].is_string() && job("lance")["rt_formats"].as_array().is_some_and(|formats| formats.len() == 1));
+    // Aucun pixel shader, aucune cible de rendu : il ne reste que la profondeur.
+    assert!(job("ombre")["ps"].is_null() && job("ombre")["rt_formats"].as_array().is_some_and(|formats| formats.is_empty()));
+    assert!(run.row("ombre").contains("sans pixel shader, profondeur seule"), "{}", run.text);
+
+    for pipeline in ["seul", "paire", "delie", "lance", "ombre"] {
+        assert!(run.row(pipeline).contains("maillage   "), "{}", run.text);
+    }
+    if run.text.contains("ne prend pas en charge les mesh shaders") {
+        assert!(run.text.contains("Bilan : 0 réussi(s), 5 non tenté(s)"), "{}", run.text);
+        return;
+    }
+    assert!(run.row("seul").contains("réussi") && run.row("seul").contains("pixel shader généré"), "{}", run.text);
+    assert!(run.row("paire").contains("réussi") && !run.row("paire").contains("généré"), "{}", run.text);
+    assert!(run.row("lance").contains("réussi"), "{}", run.text);
+    assert!(run.row("ombre").contains("réussi"), "{}", run.text);
+    let refused = run.row("delie");
+    assert!(refused.contains("refusé") && refused.contains("E_INVALIDARG"), "{refused}");
+    assert!(refused.contains("les sorties du mesh shader ne couvrent pas les entrées du pixel shader"), "{refused}");
 }

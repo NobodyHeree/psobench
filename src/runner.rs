@@ -21,6 +21,7 @@ pub fn kind_label(kind: Kind) -> &'static str {
     match kind {
         Kind::Compute => "calcul",
         Kind::Graphics => "graphique",
+        Kind::Mesh => "maillage",
     }
 }
 
@@ -217,6 +218,8 @@ mod tests {
                 cs: None,
                 vs: None,
                 ps: None,
+                amp: None,
+                ms: None,
                 input_layout: Vec::new(),
                 rt_formats: Vec::new(),
                 validate: false,

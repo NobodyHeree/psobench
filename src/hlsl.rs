@@ -197,7 +197,17 @@ pub enum Role {
     Compute,
     Vertex,
     Pixel,
+    Mesh,
+    Amplification,
     Unsupported(&'static str),
+}
+
+impl Role {
+    /// Une étape qui ne se reconnaît parfois qu'à son nom. Un mesh shader ou une étape
+    /// d'amplification portent toujours un attribut : leur nom ne sert qu'à les apparier.
+    fn guides(&self) -> bool {
+        matches!(self, Role::Compute | Role::Vertex | Role::Pixel)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -505,24 +515,25 @@ impl Unit {
                 Some("pixel") => Role::Pixel,
                 Some("geometry") => Role::Unsupported("géométrie"),
                 Some("hull" | "domain") => Role::Unsupported("tessellation"),
-                Some("mesh") => Role::Unsupported("mesh"),
-                Some("amplification") => Role::Unsupported("amplification"),
+                Some("mesh") => Role::Mesh,
+                Some("amplification") => Role::Amplification,
                 Some("node") => Role::Unsupported("graphe de travail"),
                 _ => Role::Unsupported("lancer de rayons"),
             });
         }
+        // Avant `outputtopology` : un hull shader en porte un lui aussi.
+        if ["patchconstantfunc", "outputcontrolpoints", "domain"].iter().any(|name| attribute(name).is_some()) {
+            return Some(Role::Unsupported("tessellation"));
+        }
         if attribute("outputtopology").is_some() {
-            return Some(Role::Unsupported("mesh"));
+            return Some(Role::Mesh);
         }
         if attribute("numthreads").is_some() {
             let dispatches = function.calls.contains("DispatchMesh");
-            return Some(if dispatches { Role::Unsupported("amplification") } else { Role::Compute });
+            return Some(if dispatches { Role::Amplification } else { Role::Compute });
         }
         if attribute("maxvertexcount").is_some() {
             return Some(Role::Unsupported("géométrie"));
-        }
-        if ["patchconstantfunc", "outputcontrolpoints", "domain"].iter().any(|name| attribute(name).is_some()) {
-            return Some(Role::Unsupported("tessellation"));
         }
 
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
@@ -548,7 +559,7 @@ impl Unit {
         }
         // Reste ce que les sémantiques ne suffisent pas à dire.
         let writes_nothing = outputs.is_empty() && function.return_type == "void";
-        match hint {
+        match hint.filter(Role::guides) {
             // Un pixel shader qui n'écrit que la profondeur, ou rien du tout.
             Some(Role::Pixel) if writes_nothing && (!inputs.is_empty() || function.name == "main") => Some(Role::Pixel),
             None if writes_nothing && function.name == "main" && inputs.iter().any(|s| s == "SV_POSITION") => Some(Role::Pixel),
@@ -567,7 +578,7 @@ impl Unit {
         let called: HashSet<&str> = self.functions.iter().flat_map(|f| f.calls.iter()).chain(self.outside_calls.iter()).map(String::as_str).collect();
         let mut entries: Vec<Entry> = Vec::new();
         for function in self.functions.iter().filter(|f| !f.template && !called.contains(f.name.as_str())) {
-            let hint = marker(&function.name).map(|(role, _)| role).or(file_hint);
+            let hint = marker(&function.name).map(|(role, _)| role).filter(Role::guides).or(file_hint);
             if let Some(role) = self.role(function, hint) {
                 if !entries.iter().any(|e| e.name == function.name) {
                     entries.push(Entry { name: function.name.clone(), role });
@@ -612,19 +623,34 @@ impl Unit {
 }
 
 /// Ce qu'un nom de fichier ou de fonction dit de l'étape, et où : `objectVS_simple`, `PSMain`,
-/// `blur_ps`, `mesh.frag`...
+/// `blur_ps`, `mesh.frag`, `MeshletMS`...
+///
+/// Les marques des étapes ordinaires passent d'abord. Celles d'un mesh shader et d'une étape
+/// d'amplification, `MS` et `AS`, terminent aussi bien des sigles (`RMS`, `TLAS`) : elles ne
+/// sont lues que dans un nom qui n'en porte pas d'autre.
 pub fn marker(name: &str) -> Option<(Role, Range<usize>)> {
+    let ordinary = |word: &str| match word {
+        "vs" | "vert" | "vertex" => Some(Role::Vertex),
+        "ps" | "frag" | "fragment" | "pixel" => Some(Role::Pixel),
+        "cs" | "comp" | "compute" => Some(Role::Compute),
+        _ => None,
+    };
+    let meshlet = |word: &str| match word {
+        "ms" => Some(Role::Mesh),
+        "as" => Some(Role::Amplification),
+        _ => None,
+    };
+    marked(name, &ordinary).or_else(|| marked(name, &meshlet))
+}
+
+/// La dernière marque d'un nom. `role` : l'étape que désigne un mot en minuscules, deux lettres
+/// pour un sigle collé à un autre mot.
+fn marked(name: &str, role: &dyn Fn(&str) -> Option<Role>) -> Option<(Role, Range<usize>)> {
     // Un mot entier, entre tirets bas, points ou tirets.
     let mut end = name.len();
     for word in name.rsplit(['_', '.', '-']) {
         let start = end - word.len();
-        let role = match word.to_ascii_lowercase().as_str() {
-            "vs" | "vert" | "vertex" => Some(Role::Vertex),
-            "ps" | "frag" | "fragment" | "pixel" => Some(Role::Pixel),
-            "cs" | "comp" | "compute" => Some(Role::Compute),
-            _ => None,
-        };
-        if let Some(role) = role {
+        if let Some(role) = role(&word.to_ascii_lowercase()) {
             return Some((role, start..end));
         }
         end = start.saturating_sub(1);
@@ -632,11 +658,12 @@ pub fn marker(name: &str) -> Option<(Role, Range<usize>)> {
     // Deux majuscules collées à un mot : la suite ne doit pas prolonger un sigle (`CSM`, `PSO`).
     let bytes = name.as_bytes();
     for at in (0..bytes.len().saturating_sub(1)).rev() {
-        let role = match &bytes[at..at + 2] {
-            b"VS" => Role::Vertex,
-            b"PS" => Role::Pixel,
-            b"CS" => Role::Compute,
-            _ => continue,
+        let pair = &bytes[at..at + 2];
+        if !pair.iter().all(u8::is_ascii_uppercase) {
+            continue;
+        }
+        let Some(role) = role(&String::from_utf8_lossy(pair).to_ascii_lowercase()) else {
+            continue;
         };
         let ends_a_word = match (bytes.get(at + 2), bytes.get(at + 3)) {
             (None, _) => true,
@@ -771,6 +798,7 @@ float4 Explicite() : SV_Target { return 0; }
 void Geometrie(triangle Sommet entree[3], inout TriangleStream<Sommet> sortie) {}
 
 [domain(\"tri\")]
+[outputtopology(\"triangle_cw\")]
 [patchconstantfunc(\"Constantes\")]
 Sommet Coque(InputPatch<Sommet, 3> patch, uint i : SV_OutputControlPointID) { return patch[i]; }
 ";
@@ -778,8 +806,8 @@ Sommet Coque(InputPatch<Sommet, 3> patch, uint i : SV_OutputControlPointID) { re
             entries(source),
             [
                 entry("Calcul", Role::Compute),
-                entry("Maillage", Role::Unsupported("mesh")),
-                entry("Tri", Role::Unsupported("amplification")),
+                entry("Maillage", Role::Mesh),
+                entry("Tri", Role::Amplification),
                 entry("Rayons", Role::Unsupported("lancer de rayons")),
                 entry("Explicite", Role::Pixel),
                 entry("Geometrie", Role::Unsupported("géométrie")),
@@ -868,6 +896,15 @@ float4 main(float2 uv : TEXCOORD0) : SV_Target0
         }
         assert_eq!(marker("objectVS_simple"), Some((Role::Vertex, 6..8)));
         assert_eq!(marker("blur_ps"), Some((Role::Pixel, 5..7)));
+
+        // Un mesh shader et son étape d'amplification, quand rien d'autre ne marque le nom.
+        assert_eq!(marker("MeshletMS"), Some((Role::Mesh, 7..9)));
+        assert_eq!(marker("MeshletAS"), Some((Role::Amplification, 7..9)));
+        assert_eq!(role("cull_as"), Some(Role::Amplification));
+        assert_eq!(role("ResolveMSAA"), None);
+        for name in ["BuildTLAS_CS", "AtlasPS", "PSSampleBIAS", "rms_vs"] {
+            assert!(role(name).is_some_and(|role| role.guides()), "{name}");
+        }
     }
 
     #[test]

@@ -208,7 +208,7 @@ Le défaut à garder est celui du premier essai : même résultat, même code d'
 2. retirer des tranches de lignes voisines, de la moitié du fichier jusqu'à la ligne seule ;
 3. retirer des blocs entiers, ou seulement leurs accolades quand leur contenu doit rester.
 
-Le résultat va dans `psobench-out\reduit`, avec les autres étapes du pipeline telles quelles : ce dossier se relit avec `psobench run`, et se joint à un rapport de bug. Sur les exemples, un shader de 59 lignes dont le défaut tenait à un appel de fonction est ramené à 15 lignes en 138 essais, dont 24 seulement vont jusqu'à la carte : une source amputée compile rarement, et `dxc` l'écarte avant.
+Le résultat va dans `psobench-out\reduit`, avec les autres étapes du pipeline telles quelles et les en-têtes que ces fichiers incluent : ce dossier se relit avec `psobench run`, et se joint à un rapport de bug. Sur les exemples, un shader de 59 lignes dont le défaut tenait à un appel de fonction est ramené à 15 lignes en 138 essais, dont 24 seulement vont jusqu'à la carte : une source amputée compile rarement, et `dxc` l'écarte avant.
 
 Quand un pipeline compte plusieurs étapes (vertex et pixel, ou amplification, mesh et pixel), seul le fichier donné est réduit. Une ligne de réglages `// psobench:` n'est jamais retirée.
 

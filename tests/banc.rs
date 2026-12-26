@@ -157,6 +157,29 @@ fn reduction_keeps_only_what_the_fault_needs() {
 }
 
 #[test]
+fn a_reduced_shader_takes_its_headers_along() {
+    let shaders = folder("reduction-entetes-shaders");
+    fs::create_dir_all(shaders.join("commun")).unwrap();
+    fs::write(shaders.join("commun").join("outils.hlsli"), "#include \"reglages.hlsli\"\nfloat Gain(float x) { return x * GAIN; }\n").unwrap();
+    fs::write(shaders.join("commun").join("reglages.hlsli"), "#define GAIN 2.0\n").unwrap();
+    let source = "#include \"commun/outils.hlsli\"\nRWTexture2D<float4> Sortie : register(u0);\n// Un commentaire qui partira.\n\
+                  [numthreads(8, 8, 1)]\nvoid main(uint3 id : SV_DispatchThreadID)\n{\n    float inutile = id.x;\n    Sortie[id.xy] = Gain(id.y);\n}\n";
+    fs::write(shaders.join("flou.cs.hlsl"), source).unwrap();
+
+    let out = folder("reduction-entetes");
+    let run = psobench(&["reduce", text(&shaders.join("flou.cs.hlsl")), "--adapter", SOFTWARE, "--out", text(&out)], Some("crash-if:Gain(id.y)"));
+    assert_eq!(run.code, 0, "{}", run.text);
+
+    let reduit = out.join("reduit");
+    let reduced = fs::read_to_string(reduit.join("flou.cs.hlsl")).unwrap();
+    assert!(reduced.contains("#include \"commun/outils.hlsli\"") && !reduced.contains("inutile"), "{reduced}");
+    // L'en-tête inclus, et celui qu'il inclut à son tour, suivent à la même place.
+    assert!(reduit.join("commun").join("outils.hlsli").is_file() && reduit.join("commun").join("reglages.hlsli").is_file());
+    let healthy = psobench(&["run", text(&reduit), "--adapter", SOFTWARE, "--out", text(&out.join("sain"))], None);
+    assert!(healthy.row("flou").contains("réussi"), "{}", healthy.text);
+}
+
+#[test]
 fn a_healthy_shader_has_nothing_to_reduce() {
     let out = folder("rien");
     let run = psobench(&["reduce", "shaders/vagues.cs.hlsl", "--adapter", SOFTWARE, "--out", text(&out)], None);

@@ -22,6 +22,7 @@ psobench list
 psobench run shaders
 psobench run shaders --adapter "RX 7900" --timeout 30 --validate
 psobench reduce shaders\fautif.cs.hlsl
+psobench import C:\code\un-moteur\shaders corpus
 ```
 
 | Option | Effet |
@@ -33,6 +34,8 @@ psobench reduce shaders\fautif.cs.hlsl
 | `--out <dossier>` | Dossier des binaires et du rapport. Par défaut, `psobench-out`. |
 | `--validate` | Active la couche de débogage D3D12, qui explique les refus. Demande les outils graphiques de Windows. |
 | `--keep-cache` | Laisse le cache de shaders du pilote répondre. |
+| `--define <NOM[=VALEUR]>` | Pour `import` : macro donnée au préprocesseur. Se répète. |
+| `--include <dossier>` | Pour `import` : dossier où chercher les `#include`. Se répète. |
 
 Le code de sortie vaut 1 si au moins un pipeline a planté, s'est bloqué ou a fait perdre la carte.
 
@@ -51,7 +54,7 @@ Par défaut, psobench ajoute donc un suffixe différent à chaque lancement au n
 | `nom.cs.hlsl` | calcul |
 | `nom.vs.hlsl` et `nom.ps.hlsl` | graphique |
 | `nom.ps.hlsl` seul | graphique, avec un vertex shader généré d'après les entrées du pixel shader |
-| `nom.vs.hlsl` seul | graphique, profondeur seule |
+| `nom.vs.hlsl` seul | graphique, profondeur seule, s'il sort une `SV_Position` |
 
 Le point d'entrée est `main`. Une ligne de commentaire en tête de fichier change les réglages d'un shader :
 
@@ -60,6 +63,38 @@ Le point d'entrée est `main`. Une ligne de commentaire en tête de fichier chan
 ```
 
 La signature racine, la disposition des sommets et les formats des cibles de rendu sont déduits des shaders eux-mêmes. Il n'y a rien à déclarer.
+
+Le vertex shader généré reprend les entrées du pixel shader une à une : même sémantique, même registre, même précision (`min16float` compris), distances de découpe comprises. Il est gardé dans le dossier de sortie, sous le nom `vs_genere.hlsl`.
+
+## Importer les shaders d'un autre projet
+
+Un vrai projet ne range pas ses shaders comme psobench les attend : en-têtes partagés, chemins d'inclusion réglés ailleurs, plusieurs points d'entrée par fichier, noms sortis de macros. `import` lit un tel dossier et en écrit un autre, que `run` prend tel quel :
+
+```
+psobench import C:\code\un-moteur\shaders corpus
+psobench run corpus
+```
+
+Pour chaque fichier `.hlsl` du dossier source, sous-dossiers compris :
+
+1. `dxc` déroule le fichier avec son préprocesseur. Les `#include` et les macros disparaissent : il reste un texte autonome, celui que le compilateur voit vraiment.
+2. psobench y cherche les points d'entrée. Les attributs décident d'abord (`[shader("...")]`, `[numthreads]`, `[outputtopology]`), puis les sémantiques (une sortie `SV_Target` fait un pixel shader, une sortie `SV_Position` un vertex shader), puis le nom de la fonction ou du fichier (`VSMain`, `fooPS.hlsl`). Une fonction appelée par une autre n'est jamais un point d'entrée, et un fichier qui a un `main` n'a que lui.
+3. Chaque point d'entrée est écrit dans son propre fichier, sans les fonctions qu'il n'atteint pas, et compilé une fois pour vérifier qu'il tient debout.
+
+Les fichiers reçoivent un nom court et unique, tiré du fichier d'origine et du point d'entrée. Un vertex shader et un pixel shader vont ensemble quand ils viennent du même fichier, ou de deux fichiers voisins nommés `fooVS.hlsl` et `fooPS.hlsl`, et seulement si les sorties de l'un couvrent les entrées de l'autre. La première ligne dit d'où vient le texte, précédée d'une ligne `// psobench:` quand le point d'entrée n'est pas `main`.
+
+Quand un en-tête reste introuvable, parce que le projet d'origine réglait ce chemin dans son système de construction, psobench le cherche par son nom dans le dossier source, au plus près du fichier qui le demande. `--include` ajoute un dossier à la main, `--define` une macro : un projet qui tire dix variantes d'un même fichier s'importe en dix passes, vers dix dossiers.
+
+Le bilan dit ce qui a été laissé de côté, et pourquoi : étape que psobench ne teste pas encore (géométrie, tessellation, mesh, lancer de rayons, et les vertex shaders sans position qui les alimentent), fichier sans point d'entrée, refus de `dxc`. Le détail complet va dans `import.json`, dans le dossier de destination. La destination doit être vide, ou remplie par un import précédent, dont les fichiers sont alors remplacés.
+
+Mesuré sur deux projets libres, avec une Radeon RX 7900 XTX :
+
+| Source | Fichiers | Shaders importés | Pipelines | Créés par le pilote |
+| --- | --- | --- | --- | --- |
+| `turanszkij/WickedEngine`, dossier `WickedEngine/shaders` | 319 | 305 | 283 | 283 |
+| `microsoft/DirectX-Graphics-Samples` | 376 | 382 | 309 | 309 |
+
+Les fichiers importés restent l'œuvre de leurs auteurs, et sous leur licence. Le préprocesseur retire les commentaires, donc aussi les en-têtes de licence : garde un corpus importé pour toi, ou vérifie la licence d'origine avant de le publier.
 
 ## Lire les résultats
 
@@ -126,7 +161,7 @@ Avec la chaîne Rust GNU (`x86_64-pc-windows-gnu`), il faut aussi `dlltool` et `
 cargo test
 ```
 
-Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des shaders, signature racine, classement des résultats, algorithme de réduction. Les tests d'intégration lancent le programme entier sur le rendu logiciel de Microsoft, présent sur toute machine Windows : ils passent donc sans carte graphique.
+Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des shaders, signature racine, classement des résultats, algorithme de réduction, lecture du HLSL pour l'import. Les tests d'intégration lancent le programme entier sur le rendu logiciel de Microsoft, présent sur toute machine Windows : ils passent donc sans carte graphique. L'un d'eux importe un petit projet écrit pour l'occasion, puis passe le résultat au banc.
 
 À chaque pull request, GitHub Actions rejoue `cargo fmt --check`, `cargo clippy` et ces tests sur une machine Windows, avec la chaîne MSVC et la version de DXC épinglée dans `.github/workflows/ci.yml`.
 
@@ -135,5 +170,7 @@ Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des 
 - Pipelines de calcul et paires vertex/pixel seulement. Pas encore de mesh shaders, de tessellation ni de pipelines de lancer de rayons (`RayQuery` dans un shader ordinaire fonctionne).
 - Un pipeline créé avec succès n'a pas été exécuté : psobench teste le compilateur du pilote, pas l'image produite.
 - Chaque lancement ajoute ses shaders au cache du pilote, sous des noms qui ne resserviront pas. Les pilotes bornent la taille de ce cache et le purgent eux-mêmes.
+- L'import reconnaît les points d'entrée d'après le texte, sans compiler chaque fonction à l'essai. Un point d'entrée qu'aucun attribut, aucune sémantique et aucun nom ne désigne lui échappe, et le fichier figure alors dans le bilan comme sans point d'entrée.
+- Un fichier importé garde les structures et les variables globales du texte déroulé, même inutiles : il peut rester long. `reduce` sert à ça.
 - La réduction travaille par lignes entières : elle ne simplifie pas l'intérieur d'une expression. Elle suppose aussi un défaut qui revient à chaque essai, et le signale à la fin si ce n'est pas le cas.
 - Le module fautif d'un plantage n'est connu que si Windows laisse le processus l'écrire : un dépassement de pile ou un arrêt immédiat ne donnent que le code de l'exception.

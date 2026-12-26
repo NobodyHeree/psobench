@@ -41,6 +41,8 @@ pub struct Param {
     pub system: i32,
     /// Valeur de `D3D_REGISTER_COMPONENT_TYPE`.
     pub component: i32,
+    /// Valeur de `D3D_MIN_PRECISION` (0 : pleine précision, 1 : `min16float`, 5 : `min16uint`…).
+    pub min_precision: i32,
     pub mask: u8,
 }
 
@@ -162,24 +164,9 @@ impl Dxc {
             args.push("-D".into());
             args.push(define.clone());
         }
-        let storage: Vec<Vec<u16>> = args.iter().map(|a| wide(a)).collect();
-        let pointers: Vec<PCWSTR> = storage.iter().map(|a| PCWSTR(a.as_ptr())).collect();
-
-        // SAFETY: `buffer` et `pointers` désignent des données qui vivent jusqu'à la fin du bloc.
+        // SAFETY: les interfaces rendues par `invoke` sont valides, et leurs tampons vivent autant qu'elles.
         unsafe {
-            let buffer = DxcBuffer { Ptr: source.as_ptr().cast(), Size: source.len(), Encoding: DXC_CP_UTF8.0 };
-            let include = self.utils.CreateDefaultIncludeHandler().map_err(|e| e.to_string())?;
-            let result: IDxcResult = self.compiler.Compile(&buffer, Some(&pointers), &include).map_err(|e| e.to_string())?;
-            let messages = output::<IDxcBlobUtf8>(&result, DXC_OUT_ERRORS)
-                .map(|blob| {
-                    let bytes = std::slice::from_raw_parts(blob.GetStringPointer().0, blob.GetStringLength());
-                    String::from_utf8_lossy(bytes).trim().to_string()
-                })
-                .unwrap_or_default();
-            let status = result.GetStatus().map_err(|e| e.to_string())?;
-            if status.is_err() {
-                return Err(if messages.is_empty() { format!("dxc a échoué ({status:?})") } else { messages });
-            }
+            let (result, messages) = self.invoke(source, &args)?;
             let object: IDxcBlob = output(&result, DXC_OUT_OBJECT).ok_or("dxc n'a produit aucun binaire")?;
             let dxil = blob_bytes(&object).to_vec();
             if dxil.is_empty() {
@@ -190,6 +177,48 @@ impl Dxc {
             self.reflect(&reflection, &mut shader).map_err(|e| format!("réflexion : {e}"))?;
             Ok(shader)
         }
+    }
+
+    /// Déroule les `#include` et les macros d'une source : le texte rendu se compile seul.
+    /// `Err` : les messages du compilateur.
+    pub fn preprocess(&self, name: &str, source: &str, defines: &[String], include_dirs: &[PathBuf]) -> Result<String, String> {
+        let mut args: Vec<String> = vec![name.into(), "-P".into()];
+        for dir in include_dirs {
+            args.push("-I".into());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        for define in defines {
+            args.push("-D".into());
+            args.push(define.clone());
+        }
+        // SAFETY: comme dans `compile`.
+        unsafe {
+            let (result, messages) = self.invoke(source, &args)?;
+            let Some(text) = output::<IDxcBlob>(&result, DXC_OUT_HLSL) else {
+                return Err(if messages.is_empty() { "dxc n'a rendu aucun texte".to_string() } else { messages });
+            };
+            Ok(String::from_utf8_lossy(blob_bytes(&text)).into_owned())
+        }
+    }
+
+    /// Lance dxc sur une source. Rend son résultat et ses avertissements, ou ses messages s'il a échoué.
+    unsafe fn invoke(&self, source: &str, args: &[String]) -> Result<(IDxcResult, String), String> {
+        let storage: Vec<Vec<u16>> = args.iter().map(|a| wide(a)).collect();
+        let pointers: Vec<PCWSTR> = storage.iter().map(|a| PCWSTR(a.as_ptr())).collect();
+        let buffer = DxcBuffer { Ptr: source.as_ptr().cast(), Size: source.len(), Encoding: DXC_CP_UTF8.0 };
+        let include = self.utils.CreateDefaultIncludeHandler().map_err(|e| e.to_string())?;
+        let result: IDxcResult = self.compiler.Compile(&buffer, Some(&pointers), &include).map_err(|e| e.to_string())?;
+        let messages = output::<IDxcBlobUtf8>(&result, DXC_OUT_ERRORS)
+            .map(|blob| {
+                let bytes = std::slice::from_raw_parts(blob.GetStringPointer().0, blob.GetStringLength());
+                String::from_utf8_lossy(bytes).trim().to_string()
+            })
+            .unwrap_or_default();
+        let status = result.GetStatus().map_err(|e| e.to_string())?;
+        if status.is_err() {
+            return Err(if messages.is_empty() { format!("dxc a échoué ({status:?})") } else { messages });
+        }
+        Ok((result, messages))
     }
 
     unsafe fn reflect(&self, blob: &IDxcBlob, shader: &mut Shader) -> windows::core::Result<()> {
@@ -220,6 +249,7 @@ impl Dxc {
             register: p.Register,
             system: p.SystemValueType.0,
             component: p.ComponentType.0,
+            min_precision: p.MinPrecision.0,
             mask: p.Mask,
         };
         for i in 0..desc.InputParameters {

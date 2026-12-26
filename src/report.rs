@@ -107,6 +107,11 @@ pub fn first_line(text: &str) -> String {
     short
 }
 
+/// La ligne d'un message de dxc qui dit l'erreur, sans les avertissements qui la précèdent.
+pub fn main_line(text: &str) -> String {
+    first_line(text.lines().find(|line| line.contains("error:")).unwrap_or(text))
+}
+
 pub fn summary(rows: &[Row]) -> String {
     let count = |status: Status| rows.iter().filter(|r| r.status == status).count();
     let mut parts = vec![format!("{} réussi(s)", count(Status::Ok))];
@@ -156,6 +161,13 @@ mod tests {
         assert_eq!(milliseconds(Some(99.96)), "100.0 ms");
         assert_eq!(milliseconds(Some(250.4)), "250 ms");
         assert_eq!(milliseconds(None), "");
+    }
+
+    #[test]
+    fn the_main_line_is_the_error_not_the_warnings_before_it() {
+        let message = "a.hlsl:3:1: warning: conversion\n    x = y;\na.hlsl:9:2: error: identifiant inconnu\na.hlsl:12:1: error: autre";
+        assert_eq!(main_line(message), "a.hlsl:9:2: error: identifiant inconnu");
+        assert_eq!(main_line("\nrien de spécial\nsuite"), "rien de spécial");
     }
 
     #[test]

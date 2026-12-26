@@ -163,9 +163,115 @@ fn bad_arguments_are_explained() {
         (&["reduce", "shaders", "--adapter", SOFTWARE][..], "n'est pas un fichier"),
         (&["run", "shaders", "--adapter", "carte-inconnue"][..], "aucune carte"),
         (&["run"][..], "il manque"),
+        (&["import", "shaders"][..], "il manque le dossier de destination"),
+        (&["import", "dossier-qui-n-existe-pas", "ailleurs"][..], "n'est pas un dossier"),
+        (&["import", "shaders", "shaders"][..], "ne peut pas être le dossier source"),
     ] {
         let run = psobench(args, None);
         assert_eq!(run.code, 2, "{args:?} : {}", run.text);
         assert!(run.text.contains(message), "{args:?} : {}", run.text);
     }
+}
+
+/// Écrit les fichiers d'un projet de shaders tel qu'on en trouve ailleurs : des en-têtes partagés,
+/// plusieurs points d'entrée par fichier, des macros, et des étapes que psobench ne teste pas.
+fn foreign_project(root: &Path) {
+    let files = [
+        (
+            "Common/Math.hlsli",
+            "#ifndef MATH_HLSLI\n#define MATH_HLSLI\n#define GAIN 2.0\nfloat Carre(float x) { return x * x; }\nfloat Inutile(float x) { return x + 1; }\n#endif\n",
+        ),
+        (
+            // Deux points d'entrée, et un en-tête atteint par un chemin relatif.
+            "Demo/shaders.hlsl",
+            "#include \"../Common/Math.hlsli\"\n\
+             struct PSInput { float4 position : SV_POSITION; float2 uv : TEXCOORD; };\n\
+             PSInput VSMain(float3 position : POSITION, float2 uv : TEXCOORD)\n{\n    PSInput o;\n    o.position = float4(position, 1);\n    o.uv = uv * GAIN;\n    return o;\n}\n\
+             float4 PSMain(PSInput input) : SV_TARGET\n{\n    return float4(Carre(input.uv.x), 0, 0, 1);\n}\n",
+        ),
+        (
+            // Le point d'entrée et son attribut sortent de macros. L'en-tête n'est ni à côté ni à la
+            // racine : le projet d'origine réglait ce chemin dans son système de construction.
+            "Post/BlurCS.hlsl",
+            "#include \"Math.hlsli\"\n#define THREADS [numthreads(8, 8, 1)]\n#define ENTRY main\n\
+             RWTexture2D<float4> Sortie : register(u0);\n\
+             THREADS\nvoid ENTRY(uint3 id : SV_DispatchThreadID)\n{\n#ifdef RAPIDE\n    Sortie[id.xy] = GAIN;\n#else\n    Sortie[id.xy] = Carre(GAIN);\n#endif\n}\n",
+        ),
+        // Une variante : une macro, puis le fichier voisin.
+        ("Post/BlurRapideCS.hlsl", "#define RAPIDE 1\n#include \"BlurCS.hlsl\"\n"),
+        (
+            "Mesh/TriangleMS.hlsl",
+            "struct Sommet { float4 position : SV_Position; };\n\
+             [outputtopology(\"triangle\")]\n[numthreads(1, 1, 1)]\n\
+             void main(out vertices Sommet sommets[3], out indices uint3 triangles[1])\n{\n    SetMeshOutputCounts(3, 1);\n}\n",
+        ),
+        ("Casse/Perdu.hlsl", "#include \"nulle_part.hlsli\"\nvoid main() {}\n"),
+        ("Common/Aides.hlsl", "float Moitie(float x) { return x * 0.5; }\n"),
+    ];
+    for (name, text) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+#[test]
+fn import_turns_a_foreign_project_into_pipelines_that_run() {
+    let source = folder("import-source");
+    foreign_project(&source);
+    let destination = folder("import-destination");
+
+    let import = psobench(&["import", text(&source), text(&destination)], None);
+    assert_eq!(import.code, 0, "{}", import.text);
+    assert!(import.text.contains("Importés : 4 shader(s) en 3 pipeline(s) (2 calcul, 1 vertex, 1 pixel)"), "{}", import.text);
+    assert!(import.text.contains("étape pas encore prise en charge (mesh 1)"), "{}", import.text);
+    assert!(import.text.contains("nulle_part.hlsli"), "{}", import.text);
+    assert!(import.text.contains("Note     : 2 fichier(s)"), "{}", import.text);
+
+    let read = |name: &str| fs::read_to_string(destination.join(name)).unwrap_or_else(|e| panic!("{name} : {e}\n{}", import.text));
+    // Les deux points d'entrée du même fichier forment un pipeline, chacun avec sa directive.
+    assert!(read("shaders.vs.hlsl").starts_with("// psobench: entry=VSMain\n"));
+    let pixel = read("shaders.ps.hlsl");
+    assert!(pixel.starts_with("// psobench: entry=PSMain\n// Importé par psobench depuis Demo/shaders.hlsl"), "{pixel}");
+    assert!(pixel.contains("Carre") && !pixel.contains("VSMain(") && !pixel.contains("Inutile"), "{pixel}");
+    // Un fichier autonome : plus d'#include ni de macro, et rien que le shader n'atteint pas.
+    let blur = read("BlurCS.cs.hlsl");
+    assert!(blur.contains("[numthreads(8, 8, 1)]") && blur.contains("Carre(2.0)"), "{blur}");
+    assert!(!blur.contains("#include") && !blur.contains("GAIN") && !blur.contains("Inutile"), "{blur}");
+    assert!(!read("BlurRapideCS.cs.hlsl").contains("Carre"), "la variante ne garde pas ce qu'elle n'utilise plus");
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(destination.join("import.json")).unwrap()).unwrap();
+    let reasons: Vec<(&str, &str)> =
+        report["skipped"].as_array().unwrap().iter().map(|s| (s["source"].as_str().unwrap(), s["reason"].as_str().unwrap())).collect();
+    assert_eq!(reasons, [("Casse/Perdu.hlsl", "preprocess"), ("Common/Aides.hlsl", "no_entry"), ("Mesh/TriangleMS.hlsl", "unsupported_stage")]);
+
+    // Ce que l'import a écrit, `run` le lit tel quel.
+    let out = folder("import-banc");
+    let run = psobench(&["run", text(&destination), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.text.contains("Bilan : 3 réussi(s)"), "{}", run.text);
+    assert!(!run.row("shaders").contains("généré"), "un vrai vertex shader accompagne le pixel shader : {}", run.text);
+}
+
+#[test]
+fn import_replaces_what_it_wrote_and_touches_nothing_else() {
+    let source = folder("reimport-source");
+    foreign_project(&source);
+    let destination = folder("reimport-destination");
+    assert_eq!(psobench(&["import", text(&source), text(&destination)], None).code, 0);
+    assert!(destination.join("BlurRapideCS.cs.hlsl").is_file());
+
+    // Un fichier disparu de la source disparaît de la destination au prochain import.
+    fs::remove_file(source.join("Post/BlurRapideCS.hlsl")).unwrap();
+    let again = psobench(&["import", text(&source), text(&destination)], None);
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert!(!destination.join("BlurRapideCS.cs.hlsl").exists() && destination.join("BlurCS.cs.hlsl").is_file(), "{}", again.text);
+
+    // Un dossier qui contient autre chose n'est pas une destination : rien n'y est écrit ni effacé.
+    let occupied = folder("reimport-occupe");
+    fs::write(occupied.join("notes.txt"), "à garder").unwrap();
+    let refused = psobench(&["import", text(&source), text(&occupied)], None);
+    assert_eq!(refused.code, 2, "{}", refused.text);
+    assert!(refused.text.contains("n'est pas vide"), "{}", refused.text);
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 1);
 }

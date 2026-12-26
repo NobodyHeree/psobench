@@ -51,6 +51,8 @@ pub struct Shader {
     pub bindings: Vec<Binding>,
     pub inputs: Vec<Param>,
     pub outputs: Vec<Param>,
+    /// Pour un mesh shader : ses sorties par primitive, tenues à part de ses sorties par sommet.
+    pub per_primitive: Vec<Param>,
     /// Drapeaux `D3D_SHADER_REQUIRES_*`.
     pub requires: u64,
 }
@@ -173,7 +175,7 @@ impl Dxc {
                 return Err(if messages.is_empty() { "dxc a produit un binaire vide".to_string() } else { messages });
             }
             let reflection: IDxcBlob = output(&result, DXC_OUT_REFLECTION).ok_or("dxc n'a produit aucune réflexion")?;
-            let mut shader = Shader { dxil, bindings: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), requires: 0 };
+            let mut shader = Shader { dxil, bindings: Vec::new(), inputs: Vec::new(), outputs: Vec::new(), per_primitive: Vec::new(), requires: 0 };
             self.reflect(&reflection, &mut shader).map_err(|e| format!("réflexion : {e}"))?;
             Ok(shader)
         }
@@ -261,6 +263,11 @@ impl Dxc {
             let mut p = D3D12_SIGNATURE_PARAMETER_DESC::default();
             reflection.GetOutputParameterDesc(i, &mut p)?;
             shader.outputs.push(param(&p));
+        }
+        for i in 0..desc.PatchConstantParameters {
+            let mut p = D3D12_SIGNATURE_PARAMETER_DESC::default();
+            reflection.GetPatchConstantParameterDesc(i, &mut p)?;
+            shader.per_primitive.push(param(&p));
         }
         Ok(())
     }

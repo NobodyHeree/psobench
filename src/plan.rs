@@ -27,23 +27,41 @@ pub enum Stage {
     Cs,
     Vs,
     Ps,
+    /// Mesh shader.
+    Ms,
+    /// Étape d'amplification, devant un mesh shader.
+    As,
 }
 
 impl Stage {
+    /// L'étape que désigne le suffixe d'un fichier, ou la valeur de `stage=` dans ses réglages.
     pub fn parse(text: &str) -> Option<Stage> {
         match text.to_ascii_lowercase().as_str() {
             "cs" => Some(Stage::Cs),
             "vs" => Some(Stage::Vs),
             "ps" => Some(Stage::Ps),
+            "mesh" | "ms" => Some(Stage::Ms),
+            "as" => Some(Stage::As),
             _ => None,
         }
     }
 
+    /// Le début du profil de compilation : `ms` dans `ms_6_6`.
     pub fn prefix(self) -> &'static str {
         match self {
             Stage::Cs => "cs",
             Stage::Vs => "vs",
             Stage::Ps => "ps",
+            Stage::Ms => "ms",
+            Stage::As => "as",
+        }
+    }
+
+    /// Ce qui précède `.hlsl` dans le nom du fichier : `nom.mesh.hlsl`.
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Stage::Ms => "mesh",
+            other => other.prefix(),
         }
     }
 }
@@ -65,19 +83,24 @@ pub struct Pipeline {
     pub cs: Option<Source>,
     pub vs: Option<Source>,
     pub ps: Option<Source>,
+    /// L'étape d'amplification et le mesh shader d'un pipeline de maillage.
+    pub amp: Option<Source>,
+    pub ms: Option<Source>,
 }
 
 impl Pipeline {
     pub fn kind(&self) -> Kind {
         if self.cs.is_some() {
             Kind::Compute
+        } else if self.ms.is_some() {
+            Kind::Mesh
         } else {
             Kind::Graphics
         }
     }
 
     pub fn sources(&self) -> impl Iterator<Item = &Source> {
-        [&self.cs, &self.vs, &self.ps].into_iter().flatten()
+        [&self.cs, &self.vs, &self.amp, &self.ms, &self.ps].into_iter().flatten()
     }
 
     pub fn source_mut(&mut self, stage: Stage) -> Option<&mut Source> {
@@ -85,6 +108,8 @@ impl Pipeline {
             Stage::Cs => self.cs.as_mut(),
             Stage::Vs => self.vs.as_mut(),
             Stage::Ps => self.ps.as_mut(),
+            Stage::Ms => self.ms.as_mut(),
+            Stage::As => self.amp.as_mut(),
         }
     }
 }
@@ -138,15 +163,18 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
 /// Les pipelines d'un dossier, et ce qui a été laissé de côté.
 ///
 /// `nom.cs.hlsl` : un pipeline de calcul. `nom.vs.hlsl` et `nom.ps.hlsl` : un pipeline graphique.
+/// `nom.mesh.hlsl`, avec `nom.as.hlsl` et `nom.ps.hlsl` s'ils existent : un pipeline de maillage.
 pub fn discover(root: &Path) -> Result<(Vec<Pipeline>, Vec<String>), String> {
     let mut files = Vec::new();
     walk(root, &mut files).map_err(|e| format!("{} : {e}", root.display()))?;
     files.sort();
 
-    let mut found: BTreeMap<(String, bool), Pipeline> = BTreeMap::new();
+    let shown = |path: &Path| path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    // Les sources qui portent le même nom, une par étape.
+    let mut found: BTreeMap<String, Vec<Source>> = BTreeMap::new();
     let mut notes = Vec::new();
     for path in files {
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        let relative = shown(&path);
         let stem = &relative[..relative.len() - ".hlsl".len()];
         let text = match read_source(&path) {
             Ok(text) => text,
@@ -161,23 +189,51 @@ pub fn discover(root: &Path) -> Result<(Vec<Pipeline>, Vec<String>), String> {
             _ => (stem, None),
         };
         let Some(stage) = asked.stage.or(by_name) else {
-            notes.push(format!("{relative} : étape inconnue (nomme le fichier .cs.hlsl, .vs.hlsl ou .ps.hlsl)"));
+            notes.push(format!("{relative} : étape inconnue (nomme le fichier .cs.hlsl, .vs.hlsl, .ps.hlsl, .mesh.hlsl ou .as.hlsl)"));
             continue;
         };
-        let pipeline =
-            found.entry((name.to_string(), stage == Stage::Cs)).or_insert_with(|| Pipeline { name: name.to_string(), cs: None, vs: None, ps: None });
-        let slot = match stage {
-            Stage::Cs => &mut pipeline.cs,
-            Stage::Vs => &mut pipeline.vs,
-            Stage::Ps => &mut pipeline.ps,
-        };
-        if slot.is_some() {
+        let sources = found.entry(name.to_string()).or_default();
+        if sources.iter().any(|s| s.stage == stage) {
             notes.push(format!("{relative} : une autre source tient déjà cette étape du pipeline {name}"));
             continue;
         }
-        *slot = Some(Source { path, stage, entry: asked.entry.unwrap_or_else(|| "main".to_string()), sm: asked.sm, defines: asked.defines, text });
+        sources.push(Source { path, stage, entry: asked.entry.unwrap_or_else(|| "main".to_string()), sm: asked.sm, defines: asked.defines, text });
     }
-    Ok((found.into_values().collect(), notes))
+
+    let mut pipelines = Vec::new();
+    for (name, sources) in found {
+        let take = |stage: Stage| sources.iter().find(|s| s.stage == stage).cloned();
+        let (cs, vs, ps, amp, ms) = (take(Stage::Cs), take(Stage::Vs), take(Stage::Ps), take(Stage::As), take(Stage::Ms));
+        let empty = || Pipeline { name: name.clone(), cs: None, vs: None, ps: None, amp: None, ms: None };
+        let mut formed = Vec::new();
+        // Un pixel shader sert le vertex shader comme le mesh shader de même nom.
+        if vs.is_some() || (ps.is_some() && ms.is_none()) {
+            formed.push(Pipeline { vs, ps: ps.clone(), ..empty() });
+        }
+        if ms.is_some() {
+            formed.push(Pipeline { amp, ms, ps, ..empty() });
+        } else if let Some(amp) = amp {
+            notes.push(format!("{} : une étape d'amplification attend un mesh shader, dans {name}.mesh.hlsl", shown(&amp.path)));
+        }
+        if cs.is_some() {
+            formed.push(Pipeline { cs, ..empty() });
+        }
+        // Plusieurs pipelines sous un même nom : chacun ajoute son étape, et garde ainsi son
+        // propre dossier de sortie.
+        if formed.len() > 1 {
+            for pipeline in &mut formed {
+                let stage = match pipeline.kind() {
+                    Kind::Compute => Stage::Cs,
+                    Kind::Mesh => Stage::Ms,
+                    Kind::Graphics if pipeline.vs.is_some() => Stage::Vs,
+                    Kind::Graphics => Stage::Ps,
+                };
+                pipeline.name = format!("{name}.{}", stage.suffix());
+            }
+        }
+        pipelines.extend(formed);
+    }
+    Ok((pipelines, notes))
 }
 
 pub struct Context<'a> {
@@ -302,19 +358,67 @@ fn generated_vs(inputs: &[Param], steer: bool) -> Result<String, String> {
     ))
 }
 
+/// Le pixel shader sans entrée : il se lie à n'importe quelle étape qui le précède.
+const BARE_PS: &str = "float4 main() : SV_Target\n{\n    return float4(0, 0, 0, 1);\n}\n";
+
+/// Un pixel shader qui lit, dans le même ordre, tout ce que le mesh shader sort par sommet.
+/// `steer` : ranger les entrées registre par registre, comme le mesh shader les a rangées.
+/// `None` : une sortie que ce pixel shader ne saurait pas déclarer.
+fn generated_ps(outputs: &[Param], steer: bool) -> Option<String> {
+    let (mut fields, mut reads) = (String::new(), String::new());
+    for (i, p) in outputs.iter().enumerate() {
+        let width = p.mask.count_ones().clamp(1, 4);
+        match p.system {
+            NAME_UNDEFINED => {
+                let integer = scalar(p.component) != "float";
+                let mode = match steer {
+                    true => steering(outputs, p),
+                    false if integer => "nointerpolation ",
+                    false => "",
+                };
+                fields += &format!("    {mode}{}{width} v{i} : {}{};\n", declared(p.component, p.min_precision), p.semantic, p.index);
+            }
+            NAME_CLIP_DISTANCE | NAME_CULL_DISTANCE => {
+                let name = if p.system == NAME_CLIP_DISTANCE { "SV_ClipDistance" } else { "SV_CullDistance" };
+                fields += &format!("    float{width} v{i} : {name}{};\n", p.index);
+            }
+            NAME_POSITION => fields += &format!("    float4 v{i} : SV_Position;\n"),
+            _ => return None,
+        }
+        reads += &format!("    somme += dot((float{width})entree.v{i}, (float{width})1);\n");
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "struct Entree\n{{\n{fields}}};\n\nfloat4 main(Entree entree) : SV_Target\n{{\n    float somme = 0;\n{reads}    return float4(somme, 0, 0, 1);\n}}\n"
+    ))
+}
+
+/// Une sortie alimente-t-elle cette entrée ? `same_register` : et depuis le même registre ?
+fn feeds(output: &Param, input: &Param, same_register: bool) -> bool {
+    let placed = match same_register {
+        true => output.register == input.register && output.mask & input.mask == input.mask,
+        false => output.mask.count_ones() >= input.mask.count_ones(),
+    };
+    placed
+        && output.semantic.eq_ignore_ascii_case(&input.semantic)
+        && output.index == input.index
+        && output.component == input.component
+        && output.min_precision == input.min_precision
+}
+
 /// Chaque entrée du pixel shader a-t-elle, au même registre, une sortie du vertex shader ?
 pub fn links(vs_outputs: &[Param], ps_inputs: &[Param]) -> bool {
-    let from_vertex = |p: &&Param| matches!(p.system, NAME_UNDEFINED | NAME_POSITION | NAME_CLIP_DISTANCE | NAME_CULL_DISTANCE);
-    ps_inputs.iter().filter(from_vertex).all(|p| {
-        vs_outputs.iter().any(|o| {
-            o.semantic.eq_ignore_ascii_case(&p.semantic)
-                && o.index == p.index
-                && o.register == p.register
-                && o.component == p.component
-                && o.min_precision == p.min_precision
-                && o.mask & p.mask == p.mask
-        })
-    })
+    links_mesh(vs_outputs, &[], ps_inputs)
+}
+
+/// La même question pour un mesh shader. Ses sorties par sommet se lient comme celles d'un vertex
+/// shader, au registre près. Ses sorties par primitive ont leurs propres registres : le pixel
+/// shader les retrouve à leur sémantique.
+pub fn links_mesh(per_vertex: &[Param], per_primitive: &[Param], ps_inputs: &[Param]) -> bool {
+    let from_before = |p: &&Param| matches!(p.system, NAME_UNDEFINED | NAME_POSITION | NAME_CLIP_DISTANCE | NAME_CULL_DISTANCE);
+    ps_inputs.iter().filter(from_before).all(|p| per_vertex.iter().any(|o| feeds(o, p, true)) || per_primitive.iter().any(|o| feeds(o, p, false)))
 }
 
 /// Un vertex shader seul ne forme un pipeline que s'il donne une position au rastériseur.
@@ -383,6 +487,8 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         cs: None,
         vs: None,
         ps: None,
+        amp: None,
+        ms: None,
         input_layout: Vec::new(),
         rt_formats: Vec::new(),
         validate: ctx.validate,
@@ -397,6 +503,58 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         job.cs = Some(save("cs.dxil", &cs.dxil)?);
         bindings.extend(cs.bindings);
         requires |= cs.requires;
+    } else if let Some(source) = &pipeline.ms {
+        let ms = compile(source)?;
+        let sm = source.sm.as_deref().unwrap_or(ctx.sm);
+        if let Some(amp) = pipeline.amp.as_ref().map(compile).transpose()? {
+            job.amp = Some(save("as.dxil", &amp.dxil)?);
+            bindings.extend(amp.bindings);
+            requires |= amp.requires;
+        }
+        let ps = match &pipeline.ps {
+            Some(source) => {
+                let ps = compile(source)?;
+                if !links_mesh(&ms.outputs, &ms.per_primitive, &ps.inputs) {
+                    note = Some("les sorties du mesh shader ne couvrent pas les entrées du pixel shader".to_string());
+                }
+                Some(ps)
+            }
+            // Une position et rien qu'un pixel shader lirait : la profondeur seule, comme une passe d'ombre.
+            None if writes_position(&ms.outputs) && ms.outputs.iter().all(|p| p.system != NAME_UNDEFINED) => {
+                note = Some("sans pixel shader, profondeur seule".to_string());
+                None
+            }
+            None => {
+                // Un pixel shader qui lit tout ce que le mesh shader sort, pour que rien n'y soit
+                // inutile. S'il ne se lie pas, même rangé registre par registre : un pixel shader sans entrée.
+                let mirrors = [false, true].into_iter().filter_map(|steer| generated_ps(&ms.outputs, steer));
+                let mut built = None;
+                for (text, what) in
+                    mirrors.map(|text| (text, "pixel shader généré")).chain([(BARE_PS.to_string(), "pixel shader généré, sans entrée")])
+                {
+                    let Ok(ps) = compile_text("ps_genere.hlsl", &text, Stage::Ps, "main", sm, &[], None) else {
+                        continue;
+                    };
+                    if links(&ms.outputs, &ps.inputs) {
+                        built = Some((text, what, ps));
+                        break;
+                    }
+                }
+                let (text, what, ps) = built.ok_or("le pixel shader généré ne compile pas")?;
+                save("ps_genere.hlsl", text.as_bytes())?;
+                note = Some(what.to_string());
+                Some(ps)
+            }
+        };
+        job.ms = Some(save("ms.dxil", &ms.dxil)?);
+        bindings.extend(ms.bindings);
+        requires |= ms.requires;
+        if let Some(ps) = ps {
+            job.rt_formats = target_formats(&ps.outputs);
+            job.ps = Some(save("ps.dxil", &ps.dxil)?);
+            bindings.extend(ps.bindings);
+            requires |= ps.requires;
+        }
     } else {
         let ps = pipeline.ps.as_ref().map(compile).transpose()?;
         let vs = match (&pipeline.vs, &ps) {
@@ -612,6 +770,110 @@ mod tests {
                 "float1 v5 : FONDU0;",
             ]
         );
+    }
+
+    #[test]
+    fn a_mesh_shader_has_its_own_suffix_and_profile() {
+        assert_eq!((Stage::parse("mesh"), Stage::parse("MS"), Stage::parse("as")), (Some(Stage::Ms), Some(Stage::Ms), Some(Stage::As)));
+        assert_eq!((Stage::Ms.suffix(), Stage::Ms.prefix()), ("mesh", "ms"));
+        assert_eq!((Stage::As.suffix(), Stage::As.prefix()), ("as", "as"));
+        assert_eq!(Stage::parse("gs"), None);
+    }
+
+    #[test]
+    fn a_mesh_shader_takes_the_amplification_and_pixel_stages_of_its_name() {
+        let dir = folder("maillage");
+        let files = [
+            "dalle.mesh.hlsl",
+            "dalle.as.hlsl",
+            "dalle.ps.hlsl",
+            "seul.mesh.hlsl",
+            "orpheline.as.hlsl",
+            "double.vs.hlsl",
+            "double.mesh.hlsl",
+            "double.ps.hlsl",
+            "double.cs.hlsl",
+        ];
+        for name in files {
+            fs::write(dir.join(name), "").unwrap();
+        }
+
+        let (pipelines, notes) = discover(&dir).unwrap();
+        let shape: Vec<(&str, Kind, Vec<Stage>)> =
+            pipelines.iter().map(|p| (p.name.as_str(), p.kind(), p.sources().map(|s| s.stage).collect())).collect();
+        assert_eq!(
+            shape,
+            [
+                ("dalle", Kind::Mesh, vec![Stage::As, Stage::Ms, Stage::Ps]),
+                // Trois pipelines sous un même nom : le pixel shader sert le vertex shader et le
+                // mesh shader, et chacun garde son dossier de sortie.
+                ("double.vs", Kind::Graphics, vec![Stage::Vs, Stage::Ps]),
+                ("double.mesh", Kind::Mesh, vec![Stage::Ms, Stage::Ps]),
+                ("double.cs", Kind::Compute, vec![Stage::Cs]),
+                ("seul", Kind::Mesh, vec![Stage::Ms]),
+            ]
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("orpheline.as.hlsl") && notes[0].contains("orpheline.mesh.hlsl"), "{notes:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_generated_pixel_shader_reads_every_vertex_output_of_the_mesh_shader() {
+        // Les sorties d'un vrai mesh shader : POIDS, sans interpolation, partage le registre d'un entier.
+        let outputs = [
+            param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111),
+            param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011),
+            param("POIDS", 0, 2, NAME_UNDEFINED, FLOAT, 0b0001),
+            param("INDICE", 0, 2, NAME_UNDEFINED, UINT, 0b0010),
+            param("SV_ClipDistance", 0, 3, NAME_CLIP_DISTANCE, FLOAT, 0b0001),
+        ];
+        let fields = |steer: bool| -> Vec<String> {
+            let text = generated_ps(&outputs, steer).unwrap();
+            text.lines().filter(|l| l.contains(" : ") && l.ends_with(';')).map(|l| l.trim().to_string()).collect()
+        };
+        assert_eq!(
+            fields(false),
+            [
+                "float4 v0 : SV_Position;",
+                "float2 v1 : TEXCOORD0;",
+                "float1 v2 : POIDS0;",
+                "nointerpolation uint1 v3 : INDICE0;",
+                "float1 v4 : SV_ClipDistance0;",
+            ]
+        );
+        // Rangé registre par registre, POIDS rejoint l'entier qu'il côtoie.
+        assert_eq!(fields(true)[2], "nointerpolation float1 v2 : POIDS0;");
+
+        let text = generated_ps(&outputs, false).unwrap();
+        assert!(text.contains("somme += dot((float2)entree.v1, (float2)1);"), "{text}");
+        assert_eq!(text.matches("somme += ").count(), outputs.len(), "chaque sortie est lue : {text}");
+
+        // Une sortie qu'un pixel shader ne sait pas relire, ou aucune sortie : pas de miroir.
+        assert_eq!(generated_ps(&[param("SV_RenderTargetArrayIndex", 0, 1, 4, UINT, 0b0001)], false), None);
+        assert_eq!(generated_ps(&[], false), None);
+    }
+
+    #[test]
+    fn per_primitive_outputs_link_by_semantic_and_per_vertex_outputs_by_register() {
+        let per_vertex = [param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111), param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011)];
+        // Le mesh shader range ses sorties par primitive à part, depuis le registre 0.
+        let per_primitive = [param("COULEUR", 0, 0, NAME_UNDEFINED, FLOAT, 0b0111), param("GROUPE", 0, 0, NAME_UNDEFINED, UINT, 0b1000)];
+        // Le pixel shader, lui, les lit à la suite des entrées par sommet.
+        let reads = [
+            param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011),
+            param("GROUPE", 0, 2, NAME_UNDEFINED, UINT, 0b0100),
+            param("COULEUR", 0, 3, NAME_UNDEFINED, FLOAT, 0b0111),
+        ];
+        assert!(links_mesh(&per_vertex, &per_primitive, &reads));
+        assert!(!links(&per_vertex, &reads), "sans sorties par primitive, rien n'alimente COULEUR");
+
+        let moved = [param("TEXCOORD", 0, 2, NAME_UNDEFINED, FLOAT, 0b0011)];
+        assert!(!links_mesh(&per_vertex, &per_primitive, &moved), "une sortie par sommet reste liée à son registre");
+        let wider = [param("COULEUR", 0, 3, NAME_UNDEFINED, FLOAT, 0b1111)];
+        assert!(!links_mesh(&per_vertex, &per_primitive, &wider), "le pixel shader lit plus que ce qui sort");
+        let signed = [param("GROUPE", 0, 2, NAME_UNDEFINED, SINT, 0b0100)];
+        assert!(!links_mesh(&per_vertex, &per_primitive, &signed));
     }
 
     #[test]

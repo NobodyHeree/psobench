@@ -3,8 +3,8 @@
 //! Un shader de mille lignes qui fait planter un pilote ne dit pas où est le problème.
 //! Les vingt lignes qui suffisent à le faire planter, si.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -166,6 +166,29 @@ fn pipeline_of(pipelines: Vec<Pipeline>, file: &Path) -> Option<(Pipeline, Stage
     })
 }
 
+/// Le fichier qu'une ligne `#include "..."` demande.
+fn included(line: &str) -> Option<&str> {
+    let directive = line.trim_start().strip_prefix('#')?.trim_start().strip_prefix("include")?;
+    directive.trim_start().strip_prefix('"')?.split('"').next()
+}
+
+/// Les en-têtes qu'un texte inclut, et ceux qu'ils incluent à leur tour, tels qu'on les trouve
+/// sous `root`. `within` : le sous-dossier du fichier qui inclut, d'où partent ses chemins.
+///
+/// Un en-tête pris hors de `root` (`../commun.hlsli`, chemin absolu) n'y figure pas.
+fn headers(root: &Path, within: &Path, text: &str, into: &mut BTreeSet<PathBuf>) {
+    for name in text.lines().filter_map(included) {
+        let relative = within.join(name);
+        if !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(root.join(&relative)) else { continue };
+        if into.insert(relative.clone()) {
+            headers(root, relative.parent().unwrap_or(Path::new("")), &text, into);
+        }
+    }
+}
+
 pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String> {
     let file = &options.path;
     if !file.is_file() {
@@ -174,7 +197,7 @@ pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String>
     let dir = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let (pipelines, _) = plan::discover(dir)?;
     let (mut pipeline, stage) = pipeline_of(pipelines, file)
-        .ok_or_else(|| format!("{} n'est pas un shader reconnu (nomme-le .cs.hlsl, .vs.hlsl ou .ps.hlsl)", file.display()))?;
+        .ok_or_else(|| format!("{} n'est pas un shader reconnu (nomme-le .cs.hlsl, .vs.hlsl, .ps.hlsl, .mesh.hlsl ou .as.hlsl)", file.display()))?;
     std::fs::create_dir_all(&options.out).map_err(|e| format!("{} : {e}", options.out.display()))?;
 
     session.describe();
@@ -232,18 +255,26 @@ pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String>
     // Un dernier essai sur le résultat : un défaut qui ne revient pas à chaque fois fausse toute la réduction.
     let confirmed = same_fault(&mut pipeline, reduced.clone(), true);
 
-    // Un dossier que psobench sait relire : le shader réduit, et les autres étapes telles quelles.
+    // Un dossier que psobench sait relire : le shader réduit, les autres étapes telles quelles,
+    // et les en-têtes que les unes et les autres incluent encore.
     let folder = options.out.join("reduit");
     std::fs::create_dir_all(&folder).map_err(|e| format!("{} : {e}", folder.display()))?;
     let mut written = folder.clone();
+    let mut shared = BTreeSet::new();
     for source in original.sources() {
         let Some(name) = source.path.file_name() else { continue };
         let path = folder.join(name);
         let text = if source.stage == stage { &reduced } else { &source.text };
         std::fs::write(&path, text).map_err(|e| format!("{} : {e}", path.display()))?;
+        headers(dir, Path::new(""), text, &mut shared);
         if source.stage == stage {
             written = path;
         }
+    }
+    for header in &shared {
+        let path = folder.join(header);
+        let copied = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::copy(dir.join(header), &path));
+        copied.map_err(|e| format!("{} : {e}", path.display()))?;
     }
 
     println!();
@@ -263,6 +294,31 @@ pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_quoted_include_names_a_header_to_take_along() {
+        assert_eq!(included("#include \"outils.hlsli\""), Some("outils.hlsli"));
+        assert_eq!(included("  #  include   \"commun/outils.hlsli\" // les outils"), Some("commun/outils.hlsli"));
+        assert_eq!(included("#include <d3d12.hlsli>"), None);
+        assert_eq!(included("// #include \"ancien.hlsli\""), None);
+        assert_eq!(included("#define include \"rien\""), None);
+    }
+
+    #[test]
+    fn headers_are_followed_from_the_folder_of_the_file_that_includes_them() {
+        let root = std::env::temp_dir().join(format!("psobench-test-{}-entetes", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("commun")).unwrap();
+        std::fs::write(root.join("commun").join("outils.hlsli"), "#include \"reglages.hlsli\"\n#include \"outils.hlsli\"\n").unwrap();
+        std::fs::write(root.join("commun").join("reglages.hlsli"), "#define GAIN 2.0\n").unwrap();
+
+        let mut found = BTreeSet::new();
+        let text = "#include \"commun/outils.hlsli\"\n#include \"absent.hlsli\"\n#include \"../ailleurs.hlsli\"\n";
+        headers(&root, Path::new(""), text, &mut found);
+        // reglages.hlsli est cherché à côté de outils.hlsli, qui s'inclut lui-même sans tourner en rond.
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), [Path::new("commun").join("outils.hlsli"), Path::new("commun").join("reglages.hlsli")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn lines(text: &[&str]) -> Vec<String> {
         text.iter().map(|l| l.to_string()).collect()

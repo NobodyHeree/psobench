@@ -8,6 +8,8 @@ use std::path::PathBuf;
 pub enum Kind {
     Compute,
     Graphics,
+    /// Un mesh shader, précédé ou non d'une étape d'amplification.
+    Mesh,
 }
 
 /// Un élément de la disposition des sommets, tiré de la signature d'entrée du vertex shader.
@@ -30,6 +32,11 @@ pub struct Job {
     pub cs: Option<PathBuf>,
     pub vs: Option<PathBuf>,
     pub ps: Option<PathBuf>,
+    /// L'étape d'amplification et le mesh shader d'un pipeline de maillage.
+    #[serde(default)]
+    pub amp: Option<PathBuf>,
+    #[serde(default)]
+    pub ms: Option<PathBuf>,
     pub input_layout: Vec<Element>,
     /// Valeurs numériques de `DXGI_FORMAT`, une par cible de rendu.
     pub rt_formats: Vec<u32>,

@@ -58,8 +58,9 @@ Options de « import » (avec --sm et --dxc) :
   --define <NOM[=VALEUR]>  Macro définie pendant le prétraitement, répétable
   --include <dossier>      Dossier d'en-têtes supplémentaire, répétable
 
-Fichiers reconnus : nom.cs.hlsl (calcul), nom.vs.hlsl et nom.ps.hlsl (graphique).
-Un .ps.hlsl seul reçoit un vertex shader généré.
+Fichiers reconnus : nom.cs.hlsl (calcul), nom.vs.hlsl et nom.ps.hlsl (graphique),
+nom.mesh.hlsl avec, s'il y en a, nom.as.hlsl et nom.ps.hlsl (maillage).
+Un .ps.hlsl seul reçoit un vertex shader généré, un .mesh.hlsl seul un pixel shader généré.
 ";
 
 /// Le Shader Model utilisé quand rien d'autre n'est demandé.

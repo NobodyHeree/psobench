@@ -29,6 +29,8 @@ struct Found {
     text: String,
     inputs: Vec<Param>,
     outputs: Vec<Param>,
+    /// Pour un mesh shader : ses sorties par primitive.
+    per_primitive: Vec<Param>,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -81,7 +83,7 @@ struct Output {
     found: usize,
 }
 
-/// Le nom d'un fichier sans `.hlsl`, ni l'étape que psobench y lit (`.cs`, `.vs`, `.ps`).
+/// Le nom d'un fichier sans `.hlsl`, ni l'étape que psobench y lit (`.cs`, `.vs`, `.ps`, `.mesh`, `.as`).
 fn stem(file_name: &str) -> &str {
     let bare = match file_name.len().checked_sub(5) {
         Some(at) if file_name.is_char_boundary(at) && file_name[at..].eq_ignore_ascii_case(".hlsl") => &file_name[..at],
@@ -140,68 +142,111 @@ fn without_marker(name: &str) -> String {
     }
 }
 
-/// Décide des fichiers à écrire : quel vertex shader va avec quel pixel shader, et sous quel nom.
+/// Un mesh shader qui reçoit une charge attend une étape d'amplification devant lui.
+fn takes_payload(text: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices("payload").any(|(at, found)| !text[..at].ends_with(word) && !text[at + found.len()..].starts_with(word))
+}
+
+/// Décide des fichiers à écrire : quels shaders vont ensemble, et sous quel nom.
 ///
-/// `run` forme un pipeline graphique des fichiers `nom.vs.hlsl` et `nom.ps.hlsl`. Deux shaders ne
-/// reçoivent donc le même nom que si les sorties du premier couvrent les entrées du second.
+/// `run` forme un pipeline graphique des fichiers `nom.vs.hlsl` et `nom.ps.hlsl`, un pipeline de
+/// maillage de `nom.mesh.hlsl`, `nom.as.hlsl` et `nom.ps.hlsl`. Deux shaders ne reçoivent donc le
+/// même nom que si les sorties du premier couvrent les entrées du second. Une étape
+/// d'amplification, elle, suit le mesh shader de même nom, s'il reçoit une charge.
 fn arrange(names: &[String], relative: &[String], found: &[Found]) -> Vec<Output> {
     let mut by_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (i, shader) in found.iter().enumerate() {
         by_file.entry(shader.file).or_default().push(i);
     }
-    let links = |v: usize, p: usize| plan::links(&found[v].outputs, &found[p].inputs);
+    // `before` : un vertex shader ou un mesh shader, `p` : un pixel shader.
+    let links = |before: usize, p: usize| plan::links_mesh(&found[before].outputs, &found[before].per_primitive, &found[p].inputs);
     let of = |list: &[usize], stage: Stage| -> Vec<usize> { list.iter().copied().filter(|&i| found[i].stage == stage).collect() };
+    let bare = |i: usize| without_marker(&found[i].entry).to_lowercase();
+    // Parmi des candidats, celui qui porte le même nom que `i` à la marque d'étape près, sinon le premier.
+    let closest = |candidates: &[usize], i: usize| candidates.iter().copied().find(|&c| bare(c) == bare(i)).or(candidates.first().copied());
 
-    // (vertex, pixel, nom souhaité)
-    let mut pairs: Vec<(usize, usize, String)> = Vec::new();
-    let mut paired: HashSet<usize> = HashSet::new();
+    // (nom souhaité, shaders du groupe)
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut grouped: HashSet<usize> = HashSet::new();
 
     // Dans un même fichier : chaque pixel shader prend le vertex shader qui l'alimente.
     for (&file, list) in &by_file {
         let vertex = of(list, Stage::Vs);
         for p in of(list, Stage::Ps) {
             let fitting: Vec<usize> = vertex.iter().copied().filter(|&v| links(v, p)).collect();
-            let bare = |i: usize| without_marker(&found[i].entry).to_lowercase();
-            let same_name = fitting.iter().copied().find(|&v| bare(v) == bare(p));
-            if let Some(v) = same_name.or(fitting.first().copied()) {
+            if let Some(v) = closest(&fitting, p) {
                 let name = if list.len() == 2 { names[file].clone() } else { format!("{}_{}", names[file], found[p].entry) };
-                pairs.push((v, p, name));
-                paired.extend([v, p]);
+                groups.push((name, vec![v, p]));
+                grouped.extend([v, p]);
+            }
+        }
+        // Chaque mesh shader prend le pixel shader qu'il alimente, et l'étape d'amplification qui le lance.
+        for m in of(list, Stage::Ms) {
+            let fitting: Vec<usize> = of(list, Stage::Ps).into_iter().filter(|&p| links(m, p)).collect();
+            let amplification = if takes_payload(&found[m].text) { of(list, Stage::As) } else { Vec::new() };
+            let group: Vec<usize> = [Some(m), closest(&fitting, m), closest(&amplification, m)].into_iter().flatten().collect();
+            if group.len() > 1 {
+                let name = if list.len() == group.len() { names[file].clone() } else { format!("{}_{}", names[file], found[m].entry) };
+                grouped.extend(&group);
+                groups.push((name, group));
             }
         }
     }
 
-    // Entre deux fichiers voisins : fooPS.hlsl et fooVS.hlsl, quand chacun ne tient qu'un shader.
+    // Entre fichiers voisins qui ne tiennent chacun qu'un shader : fooPS.hlsl et fooVS.hlsl, puis
+    // fooMS.hlsl avec fooPS.hlsl et fooAS.hlsl.
     let alone: HashMap<String, usize> = by_file
         .iter()
         .filter(|(_, list)| list.len() == 1)
         .map(|(&file, list)| (relative[file][..relative[file].len() - ".hlsl".len()].to_lowercase(), list[0]))
         .collect();
-    for (&file, list) in &by_file {
-        let &[p] = list.as_slice() else {
-            continue;
-        };
-        if found[p].stage != Stage::Ps || paired.contains(&p) {
-            continue;
-        }
+    // Le voisin d'un fichier seul : le même chemin, une autre marque d'étape à la place de la sienne.
+    let neighbour = |file: usize, role: Role, markers: &[&str], stage: Stage| -> Option<usize> {
         let path = &relative[file][..relative[file].len() - ".hlsl".len()];
         let (folder, file_stem) = path.rsplit_once('/').map_or(("", path), |(folder, stem)| (folder, stem));
-        let Some((Role::Pixel, at)) = hlsl::marker(file_stem) else {
+        let (_, at) = hlsl::marker(file_stem).filter(|(found, _)| *found == role)?;
+        markers.iter().find_map(|marker| {
+            let other = format!("{folder}/{}{marker}{}", &file_stem[..at.start], &file_stem[at.end..]).to_lowercase();
+            alone.get(other.trim_start_matches('/')).copied().filter(|&i| found[i].stage == stage)
+        })
+    };
+    let singles: Vec<(usize, usize)> = by_file.iter().filter(|(_, list)| list.len() == 1).map(|(&file, list)| (file, list[0])).collect();
+    for &(file, p) in &singles {
+        if found[p].stage != Stage::Ps || grouped.contains(&p) {
             continue;
-        };
-        for vertex_marker in ["vs", "vert", "vertex"] {
-            let neighbour = format!("{folder}/{}{vertex_marker}{}", &file_stem[..at.start], &file_stem[at.end..]).to_lowercase();
-            let partner = alone.get(neighbour.trim_start_matches('/')).copied();
-            if let Some(v) = partner.filter(|&v| found[v].stage == Stage::Vs && !paired.contains(&v) && links(v, p)) {
-                pairs.push((v, p, without_marker(&names[file])));
-                paired.extend([v, p]);
-                break;
+        }
+        let partner = neighbour(file, Role::Pixel, &["vs", "vert", "vertex"], Stage::Vs);
+        if let Some(v) = partner.filter(|&v| !grouped.contains(&v) && links(v, p)) {
+            groups.push((without_marker(&names[file]), vec![v, p]));
+            grouped.extend([v, p]);
+        }
+    }
+    for &(file, m) in &singles {
+        if found[m].stage != Stage::Ms || grouped.contains(&m) {
+            continue;
+        }
+        let pixel = neighbour(file, Role::Mesh, &["ps", "frag", "pixel"], Stage::Ps).filter(|&p| links(m, p));
+        let amplification = neighbour(file, Role::Mesh, &["as"], Stage::As).filter(|&a| takes_payload(&found[m].text) && !grouped.contains(&a));
+        if pixel.is_none() && amplification.is_none() {
+            continue;
+        }
+        grouped.insert(m);
+        grouped.extend(amplification);
+        let mut joining: Vec<usize> = [Some(m), amplification].into_iter().flatten().collect();
+        // Un pixel shader déjà pris par son vertex shader voisin sert aussi le mesh shader : même nom.
+        match pixel.and_then(|p| groups.iter_mut().find(|(_, members)| members.contains(&p) && grouped.contains(&p))) {
+            Some((_, members)) => members.append(&mut joining),
+            None => {
+                joining.extend(pixel);
+                grouped.extend(pixel);
+                groups.push((without_marker(&names[file]), joining));
             }
         }
     }
 
-    // Sur le disque, `Nom` et `nom` sont le même fichier. Les calculs et les graphiques ne se
-    // gênent pas : leurs suffixes diffèrent.
+    // Sur le disque, `Nom` et `nom` sont le même fichier. Les calculs ne gênent pas les autres :
+    // leur suffixe leur est propre.
     let mut taken: HashSet<(String, bool)> = HashSet::new();
     let mut unique = |wanted: String, compute: bool| -> String {
         let mut name = wanted.clone();
@@ -213,17 +258,17 @@ fn arrange(names: &[String], relative: &[String], found: &[Found]) -> Vec<Output
         name
     };
     let mut outputs = Vec::new();
-    // Les shaders seuls d'abord : ils gardent le nom de leur fichier.
+    // Les shaders seuls d'abord : ils gardent le nom de leur fichier. Une étape d'amplification
+    // restée seule n'est pas écrite : elle ne forme pas de pipeline.
     for (&file, list) in &by_file {
-        for &i in list.iter().filter(|i| !paired.contains(i)) {
+        for &i in list.iter().filter(|i| !grouped.contains(i) && found[**i].stage != Stage::As) {
             let wanted = if list.len() == 1 { names[file].clone() } else { format!("{}_{}", names[file], found[i].entry) };
-            outputs.push(Output { name: unique(wanted, found[i].stage == Stage::Cs), stage: found[i].stage.prefix(), found: i });
+            outputs.push(Output { name: unique(wanted, found[i].stage == Stage::Cs), stage: found[i].stage.suffix(), found: i });
         }
     }
-    for (v, p, wanted) in pairs {
+    for (wanted, members) in groups {
         let name = unique(wanted, false);
-        outputs.push(Output { name: name.clone(), stage: Stage::Vs.prefix(), found: v });
-        outputs.push(Output { name, stage: Stage::Ps.prefix(), found: p });
+        outputs.extend(members.into_iter().map(|i| Output { name: name.clone(), stage: found[i].stage.suffix(), found: i }));
     }
     outputs.sort();
     outputs
@@ -372,6 +417,8 @@ impl Import<'_> {
                 Role::Compute => Stage::Cs,
                 Role::Vertex => Stage::Vs,
                 Role::Pixel => Stage::Ps,
+                Role::Mesh => Stage::Ms,
+                Role::Amplification => Stage::As,
                 Role::Unsupported(stage) => {
                     skip(Some(&entry.name), Reason::UnsupportedStage, stage.to_string());
                     continue;
@@ -390,7 +437,15 @@ impl Import<'_> {
                 Ok((_, shader)) if stage == Stage::Vs && !plan::writes_position(&shader.outputs) => {
                     skip(Some(&entry.name), Reason::UnsupportedStage, "vertex sans position".into())
                 }
-                Ok((text, shader)) => self.found.push(Found { file, entry: entry.name, stage, text, inputs: shader.inputs, outputs: shader.outputs }),
+                Ok((text, shader)) => self.found.push(Found {
+                    file,
+                    entry: entry.name,
+                    stage,
+                    text,
+                    inputs: shader.inputs,
+                    outputs: shader.outputs,
+                    per_primitive: shader.per_primitive,
+                }),
                 Err(message) => skip(Some(&entry.name), Reason::Compile, message),
             }
         }
@@ -399,16 +454,17 @@ impl Import<'_> {
 
 /// Le bilan affiché : ce qui a été écrit, et pourquoi le reste ne l'a pas été.
 fn summary(outputs: &[Output], skipped: &[Skipped]) -> Vec<String> {
-    let of = |stage: Stage| outputs.iter().filter(|o| o.stage == stage.prefix()).count();
-    let graphics: HashSet<&str> = outputs.iter().filter(|o| o.stage != Stage::Cs.prefix()).map(|o| o.name.as_str()).collect();
-    let mut lines = vec![format!(
-        "Importés : {} shader(s) en {} pipeline(s) ({} calcul, {} vertex, {} pixel)",
-        outputs.len(),
-        of(Stage::Cs) + graphics.len(),
-        of(Stage::Cs),
-        of(Stage::Vs),
-        of(Stage::Ps)
-    )];
+    let of = |stage: Stage| outputs.iter().filter(|o| o.stage == stage.suffix()).count();
+    // Comme `run` les formera : un pixel shader seul fait un pipeline, et il sert aussi bien le
+    // vertex shader que le mesh shader de même nom.
+    let named = |stage: Stage| -> HashSet<&str> { outputs.iter().filter(|o| o.stage == stage.suffix()).map(|o| o.name.as_str()).collect() };
+    let (vertex, pixel, mesh) = (named(Stage::Vs), named(Stage::Ps), named(Stage::Ms));
+    let pipelines = of(Stage::Cs) + vertex.len() + mesh.len() + pixel.iter().filter(|name| !vertex.contains(*name) && !mesh.contains(*name)).count();
+    let mut stages = format!("{} calcul, {} vertex, {} pixel", of(Stage::Cs), of(Stage::Vs), of(Stage::Ps));
+    if of(Stage::Ms) + of(Stage::As) > 0 {
+        stages += &format!(", {} mesh, {} amplification", of(Stage::Ms), of(Stage::As));
+    }
+    let mut lines = vec![format!("Importés : {} shader(s) en {pipelines} pipeline(s) ({stages})", outputs.len())];
     if skipped.is_empty() {
         return lines;
     }
@@ -481,9 +537,19 @@ pub fn command(options: &Options) -> Result<ExitCode, String> {
             println!("  {} fichiers lus sur {}", index + 1, files.len());
         }
     }
-    let Import { found, skipped, searched, .. } = import;
+    let Import { found, mut skipped, searched, .. } = import;
 
     let outputs = arrange(&names(&relative), &relative, &found);
+    // Ce qu'`arrange` n'a placé nulle part : une étape d'amplification que rien ne suit.
+    let placed: HashSet<usize> = outputs.iter().map(|output| output.found).collect();
+    for (_, shader) in found.iter().enumerate().filter(|(i, _)| !placed.contains(i)) {
+        skipped.push(Skipped {
+            source: relative[shader.file].clone(),
+            entry: Some(shader.entry.clone()),
+            reason: Reason::UnsupportedStage,
+            detail: "amplification sans mesh shader".into(),
+        });
+    }
     let mut written = Vec::new();
     for output in &outputs {
         let shader = &found[output.found];
@@ -535,7 +601,7 @@ mod tests {
     }
 
     fn shader(file: usize, entry: &str, stage: Stage, inputs: Vec<Param>, outputs: Vec<Param>) -> Found {
-        Found { file, entry: entry.into(), stage, text: String::new(), inputs, outputs }
+        Found { file, entry: entry.into(), stage, text: String::new(), inputs, outputs, per_primitive: Vec::new() }
     }
 
     fn paths(list: &[&str]) -> Vec<String> {
@@ -662,6 +728,62 @@ mod tests {
         assert!(other.starts_with("// psobench: entry=PSMain sm=6_8\n"), "{other}");
     }
 
+    fn mesh(file: usize, entry: &str, text: &str, outputs: Vec<Param>) -> Found {
+        Found { text: text.into(), ..shader(file, entry, Stage::Ms, vec![], outputs) }
+    }
+
+    #[test]
+    fn a_payload_is_a_whole_word() {
+        assert!(takes_payload("void main(uint fil : SV_GroupThreadID, in payload Charge charge)"));
+        assert!(!takes_payload("float payload_size; uint unpayload; // Payload"));
+    }
+
+    #[test]
+    fn a_mesh_shader_takes_the_pixel_and_amplification_stages_of_its_file() {
+        let found = [
+            shader(0, "ASMain", Stage::As, vec![], vec![]),
+            mesh(0, "MSMain", "in payload Charge charge", vec![position(), uv(1)]),
+            shader(0, "PSMain", Stage::Ps, vec![position(), uv(1)], vec![]),
+        ];
+        assert_eq!(arranged(&["terrain.hlsl"], &found), ["terrain.as <- 0", "terrain.mesh <- 1", "terrain.ps <- 2"]);
+
+        // Un pixel shader qu'il n'alimente pas reste à part, et le groupe prend le nom du mesh shader.
+        let found = [
+            shader(0, "ASMain", Stage::As, vec![], vec![]),
+            mesh(0, "MSMain", "in payload Charge charge", vec![position()]),
+            shader(0, "PSMain", Stage::Ps, vec![position(), uv(1)], vec![]),
+        ];
+        assert_eq!(arranged(&["terrain.hlsl"], &found), ["terrain_MSMain.as <- 0", "terrain_MSMain.mesh <- 1", "terrain_PSMain.ps <- 2"]);
+    }
+
+    #[test]
+    fn neighbour_files_form_a_mesh_pipeline() {
+        let relative =
+            ["lod/MeshletAS.hlsl", "lod/MeshletMS.hlsl", "lod/MeshletPS.hlsl", "lod/CullAS.hlsl", "lod/SphereAS.hlsl", "lod/SphereMS.hlsl"];
+        let found = [
+            shader(0, "main", Stage::As, vec![], vec![]),
+            mesh(1, "main", "in payload Charge charge", vec![position(), uv(1)]),
+            shader(2, "main", Stage::Ps, vec![position(), uv(1)], vec![]),
+            // Aucun mesh shader de ce nom.
+            shader(3, "main", Stage::As, vec![], vec![]),
+            // Un mesh shader de ce nom, mais qui ne reçoit pas de charge.
+            shader(4, "main", Stage::As, vec![], vec![]),
+            mesh(5, "main", "", vec![position()]),
+        ];
+        // Une étape d'amplification que rien ne suit n'est pas écrite.
+        assert_eq!(arranged(&relative, &found), ["Meshlet.as <- 0", "Meshlet.mesh <- 1", "Meshlet.ps <- 2", "SphereMS.mesh <- 5"]);
+    }
+
+    #[test]
+    fn a_pixel_shader_serves_its_vertex_and_its_mesh_neighbours() {
+        let found = [
+            shader(0, "main", Stage::Vs, vec![], vec![position(), uv(1)]),
+            mesh(1, "main", "", vec![position(), uv(1)]),
+            shader(2, "main", Stage::Ps, vec![position(), uv(1)], vec![]),
+        ];
+        assert_eq!(arranged(&["EcranVS.hlsl", "EcranMS.hlsl", "EcranPS.hlsl"], &found), ["Ecran.mesh <- 1", "Ecran.ps <- 2", "Ecran.vs <- 0"]);
+    }
+
     #[test]
     fn the_summary_counts_pipelines_and_names_what_was_left() {
         let outputs = [
@@ -672,6 +794,16 @@ mod tests {
         ];
         assert_eq!(summary(&outputs, &[]), ["Importés : 4 shader(s) en 3 pipeline(s) (1 calcul, 1 vertex, 2 pixel)"]);
 
+        // Un pixel shader sert le vertex shader et le mesh shader de son nom : deux pipelines.
+        let with_mesh = [
+            Output { name: "b".into(), stage: "mesh", found: 0 },
+            Output { name: "b".into(), stage: "ps", found: 1 },
+            Output { name: "b".into(), stage: "vs", found: 2 },
+            Output { name: "d".into(), stage: "as", found: 3 },
+            Output { name: "d".into(), stage: "mesh", found: 4 },
+        ];
+        assert_eq!(summary(&with_mesh, &[]), ["Importés : 5 shader(s) en 3 pipeline(s) (0 calcul, 1 vertex, 1 pixel, 2 mesh, 1 amplification)"]);
+
         let skipped = |entry: Option<&str>, reason, detail: &str| Skipped {
             source: "f.hlsl".into(),
             entry: entry.map(str::to_string),
@@ -679,7 +811,7 @@ mod tests {
             detail: detail.into(),
         };
         let left = [
-            skipped(Some("MS"), Reason::UnsupportedStage, "mesh"),
+            skipped(Some("GS"), Reason::UnsupportedStage, "géométrie"),
             skipped(Some("HS"), Reason::UnsupportedStage, "tessellation"),
             skipped(Some("DS"), Reason::UnsupportedStage, "tessellation"),
             skipped(None, Reason::NoEntry, "aucun point d'entrée reconnu"),
@@ -687,7 +819,7 @@ mod tests {
         ];
         let lines = summary(&outputs, &left);
         assert_eq!(lines[1], "Laissés  : 5");
-        assert_eq!(lines[2], "     3  étape pas encore prise en charge (mesh 1, tessellation 2)");
+        assert_eq!(lines[2], "     3  étape pas encore prise en charge (géométrie 1, tessellation 2)");
         assert_eq!(lines[3], "     1  fichier(s) sans point d'entrée reconnu");
         assert_eq!(lines[4], "     1  point(s) d'entrée refusé(s) par dxc");
         assert_eq!(lines[5], "  f.hlsl (main) : f.hlsl:9:2: error: inconnu");

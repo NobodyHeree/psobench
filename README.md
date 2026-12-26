@@ -21,6 +21,7 @@ Le dossier de sortie garde le DXIL, la signature racine et un fichier `job.json`
 psobench list
 psobench run shaders
 psobench run shaders --adapter "RX 7900" --timeout 30 --validate
+psobench reduce shaders\fautif.cs.hlsl
 ```
 
 | Option | Effet |
@@ -74,6 +75,24 @@ La signature racine, la disposition des sommets et les formats des cibles de ren
 
 Le rapport complet est écrit dans `psobench-out/rapport.json`, avec la carte, la version du pilote et celle de `dxc`. Deux rapports faits avec deux pilotes différents se comparent ligne à ligne.
 
+## Réduire un shader fautif
+
+Un shader de mille lignes qui fait planter un pilote ne dit pas où est le problème. `reduce` retire des lignes tant que le défaut reste exactement le même, et rend ce qui suffit à le reproduire :
+
+```
+psobench reduce shaders\fautif.cs.hlsl
+```
+
+Le défaut à garder est celui du premier essai : même résultat, même code d'erreur, même module fautif. Un plantage, un blocage, une carte perdue et un refus se réduisent tous. La réduction procède en trois gestes, répétés jusqu'à ce que plus rien ne parte :
+
+1. retirer les commentaires et les lignes vides ;
+2. retirer des tranches de lignes voisines, de la moitié du fichier jusqu'à la ligne seule ;
+3. retirer des blocs entiers, ou seulement leurs accolades quand leur contenu doit rester.
+
+Le résultat va dans `psobench-out\reduit`, avec les autres étapes du pipeline telles quelles : ce dossier se relit avec `psobench run`, et se joint à un rapport de bug. Sur les exemples, un shader de 59 lignes dont le défaut tenait à un appel de fonction est ramené à 15 lignes en 138 essais, dont 24 seulement vont jusqu'à la carte : une source amputée compile rarement, et `dxc` l'écarte avant.
+
+Pour un fichier `.vs.hlsl` ou `.ps.hlsl` qui va par paire, seul le fichier donné est réduit. Une ligne de réglages `// psobench:` n'est jamais retirée.
+
 ## Vérifier le banc lui-même
 
 Un pilote qui plante sur commande, ça ne se trouve pas. Pour vérifier que psobench reconnaît bien un plantage ou un blocage, la variable `PSOBENCH_SIMULATE` fait jouer ce rôle au processus enfant :
@@ -83,7 +102,11 @@ $env:PSOBENCH_SIMULATE = "crash"; psobench run shaders
 $env:PSOBENCH_SIMULATE = "hang";  psobench run shaders --timeout 3
 ```
 
-Tous les pipelines doivent sortir PLANTÉ, puis BLOQUÉ.
+Tous les pipelines doivent sortir PLANTÉ, puis BLOQUÉ. Avec `crash-if:TEXTE` ou `hang-if:TEXTE`, seuls les pipelines dont la source contient TEXTE sont touchés, ce qui permet d'essayer la réduction :
+
+```
+$env:PSOBENCH_SIMULATE = "crash-if:WavePrefixSum"; psobench reduce shaders\vagues.cs.hlsl
+```
 
 ## Compiler
 
@@ -97,8 +120,20 @@ psobench cherche `dxcompiler.dll` à côté du programme, dans `tools\dxc\bin\x6
 
 Avec la chaîne Rust GNU (`x86_64-pc-windows-gnu`), il faut aussi `dlltool` et `as` dans le PATH : ils viennent avec n'importe quel MinGW, celui de Strawberry Perl par exemple. La chaîne MSVC n'a besoin de rien de plus.
 
+## Tester
+
+```
+cargo test
+```
+
+Les tests unitaires couvrent ce qui ne touche pas à la carte : découverte des shaders, signature racine, classement des résultats, algorithme de réduction. Les tests d'intégration lancent le programme entier sur le rendu logiciel de Microsoft, présent sur toute machine Windows : ils passent donc sans carte graphique.
+
+À chaque pull request, GitHub Actions rejoue `cargo fmt --check`, `cargo clippy` et ces tests sur une machine Windows, avec la chaîne MSVC et la version de DXC épinglée dans `.github/workflows/ci.yml`.
+
 ## Limites
 
 - Pipelines de calcul et paires vertex/pixel seulement. Pas encore de mesh shaders, de tessellation ni de pipelines de lancer de rayons (`RayQuery` dans un shader ordinaire fonctionne).
 - Un pipeline créé avec succès n'a pas été exécuté : psobench teste le compilateur du pilote, pas l'image produite.
-- Le temps mesuré n'a de sens que si le cache de shaders a pu être désactivé. psobench le dit à la fin du test.
+- Chaque lancement ajoute ses shaders au cache du pilote, sous des noms qui ne resserviront pas. Les pilotes bornent la taille de ce cache et le purgent eux-mêmes.
+- La réduction travaille par lignes entières : elle ne simplifie pas l'intérieur d'une expression. Elle suppose aussi un défaut qui revient à chaque essai, et le signale à la fin si ce n'est pas le cas.
+- Le module fautif d'un plantage n'est connu que si Windows laisse le processus l'écrire : un dépassement de pile ou un arrêt immédiat ne donnent que le code de l'exception.

@@ -1,0 +1,57 @@
+name: Vérifications
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Le compilateur de shaders de Microsoft, épinglé par version et par empreinte.
+  DXC_TAG: v1.10.2611
+  DXC_ZIP: dxc_2026_11_26.zip
+  DXC_SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113
+
+jobs:
+  verifier:
+    name: Format, clippy et tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup default stable
+          cargo --version
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Télécharger DXC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:DXC_TAG --repo microsoft/DirectXShaderCompiler --pattern $env:DXC_ZIP --dir $env:RUNNER_TEMP
+          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ZIP
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($hash -ne $env:DXC_SHA256) { throw "Empreinte inattendue pour ${env:DXC_ZIP} : $hash" }
+          Expand-Archive -Path $zip -DestinationPath tools/dxc
+
+      # Les machines de GitHub n'ont pas de carte graphique : tout passe par le rendu logiciel.
+      - name: Cartes vues par le banc
+        run: cargo run --quiet -- list
+
+      - name: Tests
+        run: cargo test

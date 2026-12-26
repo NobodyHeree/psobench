@@ -50,7 +50,11 @@ pub fn list() -> windows::core::Result<Vec<Adapter>> {
             // Un écran virtuel (bureau à distance, casque) fait réapparaître la carte sur laquelle
             // il s'appuie : même puce, même pilote. Une seule ligne suffit.
             let seen = found.iter().any(|a: &Adapter| {
-                a.name == name && a.vendor == desc.VendorId && a.device == desc.DeviceId && a.driver == driver && a.vram == desc.DedicatedVideoMemory as u64
+                a.name == name
+                    && a.vendor == desc.VendorId
+                    && a.device == desc.DeviceId
+                    && a.driver == driver
+                    && a.vram == desc.DedicatedVideoMemory as u64
             });
             if seen {
                 continue;
@@ -85,5 +89,48 @@ pub fn pick<'a>(adapters: &'a [Adapter], wanted: Option<&str>) -> Result<&'a Ada
                 .find(|a| a.name.to_lowercase().contains(&needle))
                 .ok_or_else(|| format!("aucune carte dont le nom contient « {text} » (voir « psobench list »)"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(index: usize, name: &str, software: bool) -> Adapter {
+        Adapter { index, name: name.into(), vendor: 0x1002, device: 0x744C, luid_high: 0, luid_low: index as u32, vram: 0, software, driver: None }
+    }
+
+    fn cards() -> Vec<Adapter> {
+        vec![
+            adapter(0, "Microsoft Basic Render Driver", true),
+            adapter(1, "AMD Radeon RX 7900 XTX", false),
+            adapter(2, "AMD Radeon(TM) Graphics", false),
+        ]
+    }
+
+    #[test]
+    fn the_default_is_the_first_hardware_card() {
+        assert_eq!(pick(&cards(), None).unwrap().index, 1);
+        assert!(pick(&cards()[..1], None).is_err(), "une carte logicielle ne se choisit pas toute seule");
+        assert!(pick(&[], None).is_err());
+    }
+
+    #[test]
+    fn a_number_is_a_rank_and_a_text_is_part_of_the_name() {
+        assert_eq!(pick(&cards(), Some("0")).unwrap().index, 0, "une carte logicielle se choisit par son rang");
+        assert_eq!(pick(&cards(), Some("rx 7900")).unwrap().index, 1);
+        assert_eq!(pick(&cards(), Some("Basic Render")).unwrap().index, 0);
+        assert!(pick(&cards(), Some("7")).unwrap_err().contains("numéro 7"));
+        assert!(pick(&cards(), Some("GeForce")).unwrap_err().contains("GeForce"));
+    }
+
+    #[test]
+    fn vendors_are_named_by_their_pci_id() {
+        let mut card = adapter(0, "x", false);
+        assert_eq!(card.vendor_name(), "AMD");
+        card.vendor = 0x10DE;
+        assert_eq!(card.vendor_name(), "NVIDIA");
+        card.vendor = 0x1234;
+        assert_eq!(card.vendor_name(), "autre");
     }
 }

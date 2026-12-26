@@ -9,12 +9,13 @@ mod child;
 mod dxc;
 mod job;
 mod plan;
+mod reduce;
 mod report;
 mod rootsig;
 mod runner;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,11 @@ Utilisation :
       Compile chaque shader HLSL du dossier, puis crée son pipeline sur la carte
       choisie, dans un processus séparé.
 
-Options de « run » :
+  psobench reduce <fichier.hlsl> [options]
+      Réduit un shader dont le pipeline plante, se bloque ou est refusé aux seules
+      lignes qui suffisent à reproduire ce défaut.
+
+Options :
   --adapter <n|texte>   Carte à tester : numéro de « list » ou partie du nom
                         (par défaut : la plus puissante)
   --timeout <secondes>  Délai avant de déclarer un pipeline bloqué (par défaut : 60)
@@ -46,8 +51,10 @@ Fichiers reconnus : nom.cs.hlsl (calcul), nom.vs.hlsl et nom.ps.hlsl (graphique)
 Un .ps.hlsl seul reçoit un vertex shader généré.
 ";
 
+#[derive(Debug, PartialEq)]
 struct Options {
-    dir: PathBuf,
+    /// Le dossier de shaders de `run`, ou le fichier de `reduce`.
+    path: PathBuf,
     adapter: Option<String>,
     timeout: u64,
     sm: String,
@@ -59,7 +66,7 @@ struct Options {
 
 fn parse(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
-        dir: PathBuf::new(),
+        path: PathBuf::new(),
         adapter: None,
         timeout: 60,
         sm: "6_6".to_string(),
@@ -68,46 +75,89 @@ fn parse(args: &[String]) -> Result<Options, String> {
         validate: false,
         keep_cache: false,
     };
-    let mut dir = None;
+    let mut path = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| rest.next().cloned().ok_or_else(|| format!("{name} attend une valeur"));
         match arg.as_str() {
             "--adapter" => options.adapter = Some(value("--adapter")?),
-            "--timeout" => {
-                options.timeout = value("--timeout")?.parse().map_err(|_| "--timeout attend un nombre de secondes".to_string())?
-            }
+            "--timeout" => options.timeout = value("--timeout")?.parse().map_err(|_| "--timeout attend un nombre de secondes".to_string())?,
             "--sm" => options.sm = value("--sm")?.replace('.', "_"),
             "--dxc" => options.dxc = Some(PathBuf::from(value("--dxc")?)),
             "--out" => options.out = PathBuf::from(value("--out")?),
             "--validate" => options.validate = true,
             "--keep-cache" => options.keep_cache = true,
             other if other.starts_with("--") => return Err(format!("option inconnue : {other}")),
-            other if dir.is_none() => dir = Some(PathBuf::from(other)),
+            other if path.is_none() => path = Some(PathBuf::from(other)),
             other => return Err(format!("argument en trop : {other}")),
         }
     }
-    options.dir = dir.ok_or("il manque le dossier de shaders")?;
-    if !options.dir.is_dir() {
-        return Err(format!("{} n'est pas un dossier", options.dir.display()));
-    }
+    options.path = path.ok_or("il manque le dossier ou le fichier à tester")?;
     Ok(options)
+}
+
+/// Ce dont un test a besoin, ouvert une fois : la carte, le compilateur, le chemin du programme.
+struct Session {
+    adapter: adapters::Adapter,
+    dxc: dxc::Dxc,
+    exe: PathBuf,
+    /// Suffixe des points d'entrée pendant ce lancement. `None` : le cache du pilote peut répondre.
+    salt: Option<String>,
+    simulation: Option<runner::Simulation>,
+}
+
+impl Session {
+    fn open(options: &Options) -> Result<Session, String> {
+        let found = adapters::list().map_err(|e| format!("impossible de lister les cartes : {e}"))?;
+        Ok(Session {
+            adapter: adapters::pick(&found, options.adapter.as_deref())?.clone(),
+            dxc: dxc::Dxc::load(options.dxc.as_deref())?,
+            exe: std::env::current_exe().map_err(|e| format!("chemin de psobench : {e}"))?,
+            salt: if options.keep_cache { None } else { Some(new_salt()) },
+            simulation: runner::Simulation::from_env(),
+        })
+    }
+
+    fn context<'a>(&'a self, options: &'a Options) -> plan::Context<'a> {
+        plan::Context {
+            dxc: &self.dxc,
+            sm: &options.sm,
+            luid_high: self.adapter.luid_high,
+            luid_low: self.adapter.luid_low,
+            out: &options.out,
+            validate: options.validate,
+            disable_cache: !options.keep_cache,
+            salt: self.salt.as_deref(),
+        }
+    }
+
+    fn describe(&self) {
+        let driver = self.adapter.driver.as_deref().unwrap_or("inconnu");
+        println!("Carte   : {} [{:04X}:{:04X}], pilote {driver}", self.adapter.name, self.adapter.vendor, self.adapter.device);
+        println!("dxc     : {} ({})", self.dxc.version, short_path(&self.dxc.path));
+    }
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match args.first().map(String::as_str) {
-        Some("--child") => child::main(args.get(1)),
-        Some("list") => list(),
-        Some("run") => match parse(&args[1..]).and_then(|options| run(&options)) {
-            Ok(code) => code,
-            Err(message) => {
-                eprintln!("psobench : {message}");
-                ExitCode::from(2)
-            }
-        },
+    let command: fn(&Options, &Session) -> Result<ExitCode, String> = match args.first().map(String::as_str) {
+        Some("--child") => return child::main(args.get(1)),
+        Some("list") => return list(),
+        Some("run") => run,
+        Some("reduce") => reduce::command,
         _ => {
             print!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let done = parse(&args[1..]).and_then(|options| {
+        let session = Session::open(&options)?;
+        command(&options, &session)
+    });
+    match done {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("psobench : {message}");
             ExitCode::from(2)
         }
     }
@@ -163,22 +213,20 @@ fn new_salt() -> String {
 }
 
 /// Le chemin tel qu'on le taperait depuis le dossier courant, quand c'est possible.
-fn short_path(path: &std::path::Path) -> String {
-    let relative = std::env::current_dir().ok().and_then(|here| path.strip_prefix(here).ok().map(|p| p.to_path_buf()));
+fn short_path(path: &Path) -> String {
+    let relative = std::env::current_dir().ok().and_then(|here| path.strip_prefix(here).ok().map(Path::to_path_buf));
     relative.unwrap_or_else(|| path.to_path_buf()).display().to_string()
 }
 
-fn run(options: &Options) -> Result<ExitCode, String> {
-    let found = adapters::list().map_err(|e| format!("impossible de lister les cartes : {e}"))?;
-    let adapter = adapters::pick(&found, options.adapter.as_deref())?;
-    let dxc = dxc::Dxc::load(options.dxc.as_deref())?;
-    let (pipelines, notes) = plan::discover(&options.dir)?;
+fn run(options: &Options, session: &Session) -> Result<ExitCode, String> {
+    if !options.path.is_dir() {
+        return Err(format!("{} n'est pas un dossier", options.path.display()));
+    }
+    let (pipelines, notes) = plan::discover(&options.path)?;
     std::fs::create_dir_all(&options.out).map_err(|e| format!("{} : {e}", options.out.display()))?;
-    let exe = std::env::current_exe().map_err(|e| format!("chemin de psobench : {e}"))?;
 
-    println!("Carte   : {} [{:04X}:{:04X}], pilote {}", adapter.name, adapter.vendor, adapter.device, adapter.driver.as_deref().unwrap_or("inconnu"));
-    println!("dxc     : {} ({})", dxc.version, short_path(&dxc.path));
-    println!("Dossier : {} ({} pipeline(s), Shader Model {})", options.dir.display(), pipelines.len(), options.sm.replace('_', "."));
+    session.describe();
+    println!("Dossier : {} ({} pipeline(s), Shader Model {})", options.path.display(), pipelines.len(), options.sm.replace('_', "."));
     for note in &notes {
         println!("Note    : {note}");
     }
@@ -187,17 +235,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
         return Err("aucun shader reconnu dans ce dossier".into());
     }
 
-    let salt = if options.keep_cache { None } else { Some(new_salt()) };
-    let context = plan::Context {
-        dxc: &dxc,
-        sm: &options.sm,
-        luid_high: adapter.luid_high,
-        luid_low: adapter.luid_low,
-        out: &options.out,
-        validate: options.validate,
-        disable_cache: !options.keep_cache,
-        salt: salt.as_deref(),
-    };
+    let context = session.context(options);
     let width = pipelines.iter().map(|p| p.name.chars().count()).max().unwrap_or(8).max(8);
     println!("  {:<width$}  {:<9}  {:<12}  {:>9}  détail", "pipeline", "type", "résultat", "temps");
 
@@ -210,7 +248,7 @@ fn run(options: &Options) -> Result<ExitCode, String> {
         let _ = std::io::stdout().flush();
         let row = match plan::prepare(&context, pipeline) {
             Ok(prepared) => {
-                let run = runner::execute(&exe, &prepared, Duration::from_secs(options.timeout));
+                let run = runner::execute(&session.exe, &prepared, Duration::from_secs(options.timeout), session.simulation.as_ref());
                 if let Some(state) = run.validated {
                     validated = Some(validated.unwrap_or(true) && state);
                 }
@@ -220,8 +258,9 @@ fn run(options: &Options) -> Result<ExitCode, String> {
                 name: pipeline.name.clone(),
                 kind,
                 status: Status::Skipped,
+                signature: "skipped".into(),
                 ms: None,
-                detail: runner::first_line(&message),
+                detail: report::first_line(&message),
                 message: Some(message),
                 job: None,
             },
@@ -232,12 +271,14 @@ fn run(options: &Options) -> Result<ExitCode, String> {
 
     println!();
     println!("Bilan : {}", report::summary(&rows));
-    match &salt {
+    match &session.salt {
         Some(salt) => println!("Cache contourné : les points d'entrée portent le suffixe _{salt}, le pilote ne les a donc jamais vus."),
         None => println!("Cache conservé (--keep-cache) : un pipeline déjà vu peut sortir du cache du pilote sans être recompilé."),
     }
     if options.validate && validated == Some(false) {
-        println!("Couche de débogage absente : installe « Outils graphiques » dans les fonctionnalités facultatives de Windows pour que --validate explique les refus.");
+        println!(
+            "Couche de débogage absente : installe « Outils graphiques » dans les fonctionnalités facultatives de Windows pour que --validate explique les refus."
+        );
     }
     for row in rows.iter().filter(|r| r.status.is_driver_fault()) {
         if let Some(job) = &row.job {
@@ -249,13 +290,13 @@ fn run(options: &Options) -> Result<ExitCode, String> {
         tool: "psobench",
         version: env!("CARGO_PKG_VERSION"),
         unix_time: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        adapter: &adapter.name,
-        vendor_id: format!("{:04X}", adapter.vendor),
-        device_id: format!("{:04X}", adapter.device),
-        driver: adapter.driver.as_deref(),
-        dxc: &dxc.version,
+        adapter: &session.adapter.name,
+        vendor_id: format!("{:04X}", session.adapter.vendor),
+        device_id: format!("{:04X}", session.adapter.device),
+        driver: session.adapter.driver.as_deref(),
+        dxc: &session.dxc.version,
         shader_model: &options.sm,
-        entry_salt: salt.as_deref(),
+        entry_salt: session.salt.as_deref(),
         debug_layer: options.validate && validated == Some(true),
         results: &rows,
     };
@@ -265,4 +306,50 @@ fn run(options: &Options) -> Result<ExitCode, String> {
     println!("Rapport : {}", path.display());
 
     Ok(if rows.iter().any(|r| r.status.is_driver_fault()) { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn a_path_alone_takes_the_defaults() {
+        let options = parse(&args(&["shaders"])).unwrap();
+        assert_eq!(options.path, PathBuf::from("shaders"));
+        assert_eq!((options.timeout, options.sm.as_str(), options.out.as_path()), (60, "6_6", Path::new("psobench-out")));
+        assert!(!options.validate && !options.keep_cache && options.adapter.is_none() && options.dxc.is_none());
+    }
+
+    #[test]
+    fn options_are_read_in_any_order() {
+        let options =
+            parse(&args(&["--timeout", "5", "--sm", "6.5", "shaders", "--adapter", "RX 7900", "--out", "ailleurs", "--validate", "--keep-cache"]))
+                .unwrap();
+        assert_eq!(options.timeout, 5);
+        assert_eq!(options.sm, "6_5", "6.5 et 6_5 disent la même chose");
+        assert_eq!(options.adapter.as_deref(), Some("RX 7900"));
+        assert_eq!(options.out, PathBuf::from("ailleurs"));
+        assert!(options.validate && options.keep_cache);
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        let error = |words: &[&str]| parse(&args(words)).unwrap_err();
+        assert!(error(&[]).contains("il manque le dossier ou le fichier"));
+        assert!(error(&["shaders", "--timeout"]).contains("--timeout attend une valeur"));
+        assert!(error(&["shaders", "--timeout", "vite"]).contains("nombre de secondes"));
+        assert!(error(&["shaders", "--vite"]).contains("option inconnue : --vite"));
+        assert!(error(&["shaders", "autre"]).contains("argument en trop : autre"));
+    }
+
+    #[test]
+    fn a_salt_is_eight_hexadecimal_digits() {
+        let salt = new_salt();
+        assert_eq!(salt.len(), 8);
+        assert!(salt.chars().all(|c| c.is_ascii_hexdigit()), "{salt}");
+    }
 }

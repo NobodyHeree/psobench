@@ -53,9 +53,11 @@ pub struct Source {
     pub entry: String,
     pub sm: Option<String>,
     pub defines: Vec<String>,
+    /// Le texte de la source, lu une seule fois à la découverte.
+    pub text: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Pipeline {
     pub name: String,
     pub cs: Option<Source>,
@@ -71,10 +73,22 @@ impl Pipeline {
             Kind::Graphics
         }
     }
+
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        [&self.cs, &self.vs, &self.ps].into_iter().flatten()
+    }
+
+    pub fn source_mut(&mut self, stage: Stage) -> Option<&mut Source> {
+        match stage {
+            Stage::Cs => self.cs.as_mut(),
+            Stage::Vs => self.vs.as_mut(),
+            Stage::Ps => self.ps.as_mut(),
+        }
+    }
 }
 
 /// Ce qu'une ligne `// psobench: clé=valeur ...` en tête de fichier peut régler.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct Directives {
     stage: Option<Stage>,
     entry: Option<String>,
@@ -85,15 +99,14 @@ struct Directives {
 fn directives(text: &str) -> Directives {
     let mut found = Directives::default();
     for line in text.lines().take(30) {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("//").map(str::trim_start).and_then(|l| l.strip_prefix("psobench:")) else {
+        let Some(rest) = line.trim().strip_prefix("//").map(str::trim_start).and_then(|l| l.strip_prefix("psobench:")) else {
             continue;
         };
         for token in rest.split_whitespace() {
             match token.split_once('=') {
                 Some(("stage", value)) => found.stage = Stage::parse(value),
                 Some(("entry", value)) => found.entry = Some(value.to_string()),
-                Some(("sm", value)) => found.sm = Some(value.to_string()),
+                Some(("sm", value)) => found.sm = Some(value.replace('.', "_")),
                 Some(("define", value)) => found.defines.push(value.to_string()),
                 _ => {}
             }
@@ -149,12 +162,8 @@ pub fn discover(root: &Path) -> Result<(Vec<Pipeline>, Vec<String>), String> {
             notes.push(format!("{relative} : étape inconnue (nomme le fichier .cs.hlsl, .vs.hlsl ou .ps.hlsl)"));
             continue;
         };
-        let pipeline = found.entry((name.to_string(), stage == Stage::Cs)).or_insert_with(|| Pipeline {
-            name: name.to_string(),
-            cs: None,
-            vs: None,
-            ps: None,
-        });
+        let pipeline =
+            found.entry((name.to_string(), stage == Stage::Cs)).or_insert_with(|| Pipeline { name: name.to_string(), cs: None, vs: None, ps: None });
         let slot = match stage {
             Stage::Cs => &mut pipeline.cs,
             Stage::Vs => &mut pipeline.vs,
@@ -164,13 +173,7 @@ pub fn discover(root: &Path) -> Result<(Vec<Pipeline>, Vec<String>), String> {
             notes.push(format!("{relative} : une autre source tient déjà cette étape du pipeline {name}"));
             continue;
         }
-        *slot = Some(Source {
-            path,
-            stage,
-            entry: asked.entry.unwrap_or_else(|| "main".to_string()),
-            sm: asked.sm,
-            defines: asked.defines,
-        });
+        *slot = Some(Source { path, stage, entry: asked.entry.unwrap_or_else(|| "main".to_string()), sm: asked.sm, defines: asked.defines, text });
     }
     Ok((found.into_values().collect(), notes))
 }
@@ -191,11 +194,14 @@ pub struct Context<'a> {
 pub struct Prepared {
     pub job: Job,
     pub job_path: PathBuf,
+    /// Ce que la préparation a remarqué et qui aide à lire le résultat.
     pub note: Option<String>,
+    /// Le texte des sources du pipeline, bout à bout.
+    pub source_text: String,
 }
 
 fn scalar(component: i32) -> &'static str {
-    // D3D_REGISTER_COMPONENT_TYPE : entiers non signés, signés, puis flottants.
+    // D3D_REGISTER_COMPONENT_TYPE : entiers non signés, signés, puis flottants (32, 16 et 64 bits).
     match component {
         1 | 4 | 7 => "uint",
         2 | 5 | 8 => "int",
@@ -205,6 +211,7 @@ fn scalar(component: i32) -> &'static str {
 
 /// Format DXGI sur 32 bits par composante, selon le type et le nombre de composantes.
 fn vertex_format(component: i32, mask: u8) -> u32 {
+    // R32, R32G32, R32G32B32, R32G32B32A32 en FLOAT, UINT puis SINT.
     const FORMATS: [[u32; 4]; 3] = [[41, 16, 6, 2], [42, 17, 7, 3], [43, 18, 8, 4]];
     let class = match scalar(component) {
         "uint" => 1,
@@ -262,6 +269,28 @@ fn links(vs_outputs: &[Param], ps_inputs: &[Param]) -> bool {
     })
 }
 
+/// La disposition des sommets : une entrée par élément que l'assembleur doit fournir.
+fn input_layout(vs_inputs: &[Param]) -> Vec<Element> {
+    vs_inputs
+        .iter()
+        .filter(|p| !matches!(p.system, NAME_VERTEX_ID | NAME_PRIMITIVE_ID | NAME_INSTANCE_ID))
+        .map(|p| Element { semantic: p.semantic.clone(), index: p.index, format: vertex_format(p.component, p.mask) })
+        .collect()
+}
+
+/// Un format par cible de rendu que le pixel shader écrit, 0 (inconnu) pour un rang sauté.
+fn target_formats(ps_outputs: &[Param]) -> Vec<u32> {
+    let mut formats = Vec::new();
+    for p in ps_outputs.iter().filter(|p| p.system == NAME_TARGET && p.index < 8) {
+        let index = p.index as usize;
+        if formats.len() <= index {
+            formats.resize(index + 1, 0);
+        }
+        formats[index] = target_format(p.component);
+    }
+    formats
+}
+
 /// Compile les étapes d'un pipeline et écrit ce dont le processus enfant a besoin.
 /// `Err` : le pipeline ne peut pas être tenté (erreur HLSL, cas non pris en charge).
 pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
@@ -281,11 +310,10 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         ctx.dxc.compile(name, text, &entry, &format!("{}_{sm}", stage.prefix()), &defines, include)
     };
     let compile = |source: &Source| -> Result<Shader, String> {
-        let text = read_source(&source.path)?;
         // Le nom court suffit aux messages de dxc ; les #include passent par le dossier du fichier.
         let name = source.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let sm = source.sm.as_deref().unwrap_or(ctx.sm);
-        compile_text(&name, &text, source.stage, &source.entry, sm, &source.defines, source.path.parent())
+        compile_text(&name, &source.text, source.stage, &source.entry, sm, &source.defines, source.path.parent())
     };
     let save = |name: &str, bytes: &[u8]| -> Result<PathBuf, String> {
         let path = dir.join(name);
@@ -317,7 +345,7 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         bindings.extend(cs.bindings);
         requires |= cs.requires;
     } else {
-        let ps = pipeline.ps.as_ref().map(&compile).transpose()?;
+        let ps = pipeline.ps.as_ref().map(compile).transpose()?;
         let vs = match (&pipeline.vs, &ps) {
             (Some(source), ps) => {
                 let vs = compile(source)?;
@@ -330,8 +358,8 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
                 let text = generated_vs(&ps.inputs)?;
                 save("vs_genere.hlsl", text.as_bytes())?;
                 let sm = pipeline.ps.as_ref().and_then(|s| s.sm.as_deref()).unwrap_or(ctx.sm);
-                let vs = compile_text("vs_genere.hlsl", &text, Stage::Vs, "main", sm, &[], None)
-                    .map_err(|e| format!("vertex shader généré : {e}"))?;
+                let vs =
+                    compile_text("vs_genere.hlsl", &text, Stage::Vs, "main", sm, &[], None).map_err(|e| format!("vertex shader généré : {e}"))?;
                 if !links(&vs.outputs, &ps.inputs) {
                     return Err("les entrées du pixel shader ne se laissent pas reproduire automatiquement : ajoute un fichier .vs.hlsl".into());
                 }
@@ -341,24 +369,13 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
             (None, None) => return Err("pipeline sans shader".into()),
         };
 
-        for p in &vs.inputs {
-            if matches!(p.system, NAME_VERTEX_ID | NAME_PRIMITIVE_ID | NAME_INSTANCE_ID) {
-                continue;
-            }
-            job.input_layout.push(Element { semantic: p.semantic.clone(), index: p.index, format: vertex_format(p.component, p.mask) });
-        }
+        job.input_layout = input_layout(&vs.inputs);
         job.vs = Some(save("vs.dxil", &vs.dxil)?);
         bindings.extend(vs.bindings);
         requires |= vs.requires;
 
         if let Some(ps) = ps {
-            for p in ps.outputs.iter().filter(|p| p.system == NAME_TARGET && p.index < 8) {
-                let index = p.index as usize;
-                if job.rt_formats.len() <= index {
-                    job.rt_formats.resize(index + 1, 0);
-                }
-                job.rt_formats[index] = target_format(p.component);
-            }
+            job.rt_formats = target_formats(&ps.outputs);
             job.ps = Some(save("ps.dxil", &ps.dxil)?);
             bindings.extend(ps.bindings);
             requires |= ps.requires;
@@ -369,5 +386,167 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
     job.root_signature = save("racine.bin", &root)?;
     let json = serde_json::to_vec_pretty(&job).map_err(|e| e.to_string())?;
     let job_path = save("job.json", &json)?;
-    Ok(Prepared { job, job_path, note })
+    let source_text = pipeline.sources().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
+    Ok(Prepared { job, job_path, note, source_text })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D3D_REGISTER_COMPONENT_TYPE.
+    const UINT: i32 = 1;
+    const SINT: i32 = 2;
+    const FLOAT: i32 = 3;
+
+    fn param(semantic: &str, index: u32, register: u32, system: i32, component: i32, mask: u8) -> Param {
+        Param { semantic: semantic.into(), index, register, system, component, mask }
+    }
+
+    /// Un dossier vide et propre à ce test.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("psobench-test-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_directive_line_sets_stage_entry_model_and_defines() {
+        let found = directives("// psobench: stage=PS entry=PSMain sm=6.5 define=A=1 define=B\nfloat4 PSMain() : SV_Target { return 0; }\n");
+        assert_eq!(
+            found,
+            Directives { stage: Some(Stage::Ps), entry: Some("PSMain".into()), sm: Some("6_5".into()), defines: vec!["A=1".into(), "B".into()] }
+        );
+    }
+
+    #[test]
+    fn directives_come_only_from_comments_near_the_top() {
+        assert_eq!(directives("psobench: entry=Autre\nvoid main() {}\n"), Directives::default());
+        assert_eq!(directives("//psobench: entry=Colle\n").entry.as_deref(), Some("Colle"));
+        let late = format!("{}// psobench: entry=Tard\n", "\n".repeat(40));
+        assert_eq!(directives(&late), Directives::default());
+    }
+
+    #[test]
+    fn files_become_pipelines_by_name_and_stage() {
+        let dir = folder("discover");
+        fs::create_dir_all(dir.join("sous")).unwrap();
+        for (name, text) in [
+            ("calcul.cs.hlsl", "void main() {}"),
+            ("paire.vs.hlsl", "// psobench: entry=VS\n"),
+            ("paire.ps.hlsl", "\u{feff}// psobench: sm=6_5\n"),
+            ("sous/seul.ps.hlsl", ""),
+            ("libre.hlsl", "// psobench: stage=cs\n"),
+            ("perdu.hlsl", "float f() { return 1; }"),
+            ("commun.hlsli", ""),
+        ] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+
+        let (pipelines, notes) = discover(&dir).unwrap();
+        let names: Vec<(&str, Kind)> = pipelines.iter().map(|p| (p.name.as_str(), p.kind())).collect();
+        assert_eq!(names, [("calcul", Kind::Compute), ("libre", Kind::Compute), ("paire", Kind::Graphics), ("sous/seul", Kind::Graphics)]);
+
+        let paire = &pipelines[2];
+        assert_eq!(paire.vs.as_ref().unwrap().entry, "VS");
+        let ps = paire.ps.as_ref().unwrap();
+        assert_eq!((ps.entry.as_str(), ps.sm.as_deref()), ("main", Some("6_5")));
+        assert!(ps.text.starts_with("//"), "la marque d'ordre des octets est retirée");
+        assert!(pipelines[3].vs.is_none());
+
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("perdu.hlsl"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_sources_cannot_hold_the_same_stage() {
+        let dir = folder("doublon");
+        fs::write(dir.join("a.cs.hlsl"), "").unwrap();
+        fs::write(dir.join("a.hlsl"), "// psobench: stage=cs\n").unwrap();
+        let (pipelines, notes) = discover(&dir).unwrap();
+        assert_eq!(pipelines.len(), 1);
+        assert_eq!(notes.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_generated_vertex_shader_feeds_every_pixel_input_in_order() {
+        let inputs = [
+            param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111),
+            param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011),
+            param("MATERIAU", 2, 2, NAME_UNDEFINED, UINT, 0b0001),
+            param("SV_IsFrontFace", 0, 3, NAME_IS_FRONT_FACE, UINT, 0b0001),
+        ];
+        let text = generated_vs(&inputs).unwrap();
+        let fields: Vec<&str> = text.lines().filter(|l| l.contains(" : ") && l.ends_with(';')).map(str::trim).collect();
+        assert_eq!(fields, ["float4 v0 : SV_Position;", "float2 v1 : TEXCOORD0;", "uint1 v2 : MATERIAU2;"]);
+    }
+
+    #[test]
+    fn a_position_is_added_when_the_pixel_shader_reads_none() {
+        let text = generated_vs(&[param("COULEUR", 0, 0, NAME_UNDEFINED, SINT, 0b0111)]).unwrap();
+        assert!(text.contains("int3 v0 : COULEUR0;"));
+        assert!(text.contains("float4 position : SV_Position;"));
+    }
+
+    #[test]
+    fn an_input_only_a_real_vertex_shader_can_write_is_refused() {
+        // SV_ClipDistance (2) : rien ne permet de l'inventer.
+        let error = generated_vs(&[param("SV_ClipDistance", 0, 1, 2, FLOAT, 0b0001)]).unwrap_err();
+        assert!(error.contains(".vs.hlsl"), "{error}");
+    }
+
+    #[test]
+    fn linkage_needs_the_same_register_type_and_a_covering_mask() {
+        let ps = [param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111), param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011)];
+        let position = param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111);
+        let vs = |uv: Param| vec![position.clone(), uv];
+
+        assert!(links(&vs(param("texcoord", 0, 1, NAME_UNDEFINED, FLOAT, 0b0111)), &ps), "une sortie plus large convient");
+        assert!(!links(&vs(param("TEXCOORD", 0, 2, NAME_UNDEFINED, FLOAT, 0b0011)), &ps), "autre registre");
+        assert!(!links(&vs(param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0001)), &ps), "sortie trop étroite");
+        assert!(!links(&vs(param("TEXCOORD", 0, 1, NAME_UNDEFINED, UINT, 0b0011)), &ps), "autre type");
+        assert!(!links(&vs(param("TEXCOORD", 1, 1, NAME_UNDEFINED, FLOAT, 0b0011)), &ps), "autre indice");
+        assert!(!links(std::slice::from_ref(&position), &ps), "sortie absente");
+
+        // Ce que le rastériseur fournit n'a pas à sortir du vertex shader.
+        let face = [param("SV_IsFrontFace", 0, 1, NAME_IS_FRONT_FACE, UINT, 0b0001)];
+        assert!(links(&[position], &face));
+    }
+
+    #[test]
+    fn the_input_layout_skips_what_the_assembler_generates() {
+        let inputs = [
+            param("POSITION", 0, 0, NAME_UNDEFINED, FLOAT, 0b0111),
+            param("SV_VertexID", 0, 1, NAME_VERTEX_ID, UINT, 0b0001),
+            param("OS", 1, 2, NAME_UNDEFINED, UINT, 0b1111),
+            param("SV_InstanceID", 0, 3, NAME_INSTANCE_ID, UINT, 0b0001),
+        ];
+        assert_eq!(
+            input_layout(&inputs),
+            [Element { semantic: "POSITION".into(), index: 0, format: 6 }, Element { semantic: "OS".into(), index: 1, format: 3 }]
+        );
+    }
+
+    #[test]
+    fn vertex_formats_follow_type_and_width() {
+        assert_eq!([1u8, 0b11, 0b111, 0b1111].map(|mask| vertex_format(FLOAT, mask)), [41, 16, 6, 2]);
+        assert_eq!(vertex_format(UINT, 0b0011), 17);
+        assert_eq!(vertex_format(SINT, 0b1111), 4);
+        assert_eq!(vertex_format(FLOAT, 0b1100), 16, "deux composantes, où qu'elles soient dans le registre");
+        assert_eq!(vertex_format(FLOAT, 0), 41, "jamais hors du tableau");
+    }
+
+    #[test]
+    fn target_formats_follow_the_outputs_and_leave_gaps_unknown() {
+        let outputs = [
+            param("SV_Target", 0, 0, NAME_TARGET, FLOAT, 0b1111),
+            param("SV_Target", 2, 2, NAME_TARGET, UINT, 0b0001),
+            param("SV_Depth", 0, 0, 65, FLOAT, 0b0001),
+        ];
+        assert_eq!(target_formats(&outputs), [10, 0, 3]);
+        assert!(target_formats(&[]).is_empty());
+    }
 }

@@ -14,9 +14,11 @@ use crate::dxc::{Binding, RangeKind};
 const REQUIRES_RESOURCE_HEAP: u64 = 0x0200_0000;
 const REQUIRES_SAMPLER_HEAP: u64 = 0x0400_0000;
 
-/// Une table pour les plages bornées, une pour les échantillonneurs, puis une par tableau non borné.
-pub fn build(bindings: &[Binding], graphics: bool, requires: u64) -> Result<Vec<u8>, String> {
-    // Deux étapes peuvent déclarer le même registre : une seule plage, la plus grande.
+/// Les tables de descripteurs : une pour les plages bornées, une pour les échantillonneurs
+/// bornés, puis une par tableau non borné. Une table vide n'est pas gardée.
+///
+/// Deux étapes peuvent déclarer le même registre : il n'en reste qu'une plage, la plus grande.
+fn layout(bindings: &[Binding]) -> Vec<Vec<Binding>> {
     let mut merged: BTreeMap<(RangeKind, u32, u32), u32> = BTreeMap::new();
     for b in bindings {
         merged
@@ -24,41 +26,50 @@ pub fn build(bindings: &[Binding], graphics: bool, requires: u64) -> Result<Vec<
             .and_modify(|count| *count = if *count == 0 || b.count == 0 { 0 } else { (*count).max(b.count) })
             .or_insert(b.count);
     }
-
-    let mut tables: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = vec![Vec::new(), Vec::new()];
+    let mut tables: Vec<Vec<Binding>> = vec![Vec::new(), Vec::new()];
     for (&(kind, space, base), &count) in &merged {
-        let range = D3D12_DESCRIPTOR_RANGE1 {
-            RangeType: match kind {
-                RangeKind::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                RangeKind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                RangeKind::Cbv => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
-                RangeKind::Sampler => D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-            },
-            NumDescriptors: if count == 0 { u32::MAX } else { count },
-            BaseShaderRegister: base,
-            RegisterSpace: space,
-            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
-            OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
-        };
+        let binding = Binding { kind, space, base, count };
         if count == 0 {
-            tables.push(vec![range]);
+            tables.push(vec![binding]);
         } else if kind == RangeKind::Sampler {
-            tables[1].push(range);
+            tables[1].push(binding);
         } else {
-            tables[0].push(range);
+            tables[0].push(binding);
         }
     }
     tables.retain(|table| !table.is_empty());
+    tables
+}
+
+pub fn build(bindings: &[Binding], graphics: bool, requires: u64) -> Result<Vec<u8>, String> {
+    let tables: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = layout(bindings)
+        .iter()
+        .map(|table| {
+            table
+                .iter()
+                .map(|b| D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: match b.kind {
+                        RangeKind::Srv => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        RangeKind::Uav => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        RangeKind::Cbv => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                        RangeKind::Sampler => D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    },
+                    NumDescriptors: if b.count == 0 { u32::MAX } else { b.count },
+                    BaseShaderRegister: b.base,
+                    RegisterSpace: b.space,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                    OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+                })
+                .collect()
+        })
+        .collect();
 
     let parameters: Vec<D3D12_ROOT_PARAMETER1> = tables
         .iter()
         .map(|table| D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                    NumDescriptorRanges: table.len() as u32,
-                    pDescriptorRanges: table.as_ptr(),
-                },
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: table.len() as u32, pDescriptorRanges: table.as_ptr() },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         })
@@ -103,4 +114,57 @@ pub fn build(bindings: &[Binding], graphics: bool, requires: u64) -> Result<Vec<
 
 unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RangeKind::*;
+
+    fn binding(kind: RangeKind, space: u32, base: u32, count: u32) -> Binding {
+        Binding { kind, space, base, count }
+    }
+
+    fn shape(tables: &[Vec<Binding>]) -> Vec<Vec<(RangeKind, u32, u32, u32)>> {
+        tables.iter().map(|t| t.iter().map(|b| (b.kind, b.space, b.base, b.count)).collect()).collect()
+    }
+
+    #[test]
+    fn nothing_bound_means_no_table() {
+        assert!(layout(&[]).is_empty());
+    }
+
+    #[test]
+    fn bounded_ranges_share_a_table_and_samplers_get_their_own() {
+        let tables = layout(&[binding(Sampler, 0, 0, 1), binding(Uav, 0, 0, 1), binding(Cbv, 0, 0, 1), binding(Srv, 0, 0, 2)]);
+        assert_eq!(shape(&tables), [vec![(Srv, 0, 0, 2), (Uav, 0, 0, 1), (Cbv, 0, 0, 1)], vec![(Sampler, 0, 0, 1)]]);
+    }
+
+    #[test]
+    fn each_unbounded_array_gets_a_table() {
+        let tables = layout(&[binding(Srv, 1, 0, 0), binding(Srv, 2, 0, 0), binding(Cbv, 0, 0, 1)]);
+        assert_eq!(shape(&tables), [vec![(Cbv, 0, 0, 1)], vec![(Srv, 1, 0, 0)], vec![(Srv, 2, 0, 0)]]);
+    }
+
+    #[test]
+    fn a_register_declared_by_two_stages_is_kept_once_at_its_largest() {
+        let tables = layout(&[binding(Cbv, 0, 0, 1), binding(Cbv, 0, 0, 1), binding(Srv, 0, 4, 2), binding(Srv, 0, 4, 8)]);
+        assert_eq!(shape(&tables), [vec![(Srv, 0, 4, 8), (Cbv, 0, 0, 1)]]);
+
+        // Borné d'un côté, non borné de l'autre : non borné.
+        let tables = layout(&[binding(Srv, 0, 0, 4), binding(Srv, 0, 0, 0)]);
+        assert_eq!(shape(&tables), [vec![(Srv, 0, 0, 0)]]);
+    }
+
+    #[test]
+    fn the_serialized_signature_is_a_dxbc_container() {
+        for (bindings, graphics, requires) in [
+            (vec![], false, 0),
+            (vec![], true, REQUIRES_RESOURCE_HEAP | REQUIRES_SAMPLER_HEAP),
+            (vec![binding(Srv, 1, 0, 0), binding(Sampler, 0, 0, 1), binding(Cbv, 0, 0, 1)], true, 0),
+        ] {
+            let blob = build(&bindings, graphics, requires).unwrap();
+            assert_eq!(&blob[..4], b"DXBC");
+        }
+    }
 }

@@ -7,9 +7,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::child::CRASH_TAG;
-use crate::job::{Kind, Outcome};
+use crate::job::{ChildStatus, Kind, Outcome};
 use crate::plan::Prepared;
-use crate::report::{exception_name, hresult_name, Row, Status};
+use crate::report::{exception_name, first_line, hresult_name, Row, Status};
 
 pub struct Run {
     pub row: Row,
@@ -24,27 +24,69 @@ pub fn kind_label(kind: Kind) -> &'static str {
     }
 }
 
-pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration) -> Run {
-    let row = |status: Status, ms: Option<f64>, detail: String, message: Option<String>| Row {
-        name: prepared.job.name.clone(),
-        kind: kind_label(prepared.job.kind),
-        status,
-        ms,
-        detail,
-        message,
-        job: Some(prepared.job_path.display().to_string()),
-    };
+/// Comment l'enfant a fini, vu du parent.
+#[derive(Debug)]
+pub enum Waited {
+    Exited { code: u32, stdout: String, stderr: String },
+    TimedOut,
+    NotStarted(String),
+}
 
-    let spawned = Command::new(exe)
-        .arg("--child")
-        .arg(&prepared.job_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let mut child = match spawned {
+/// Un pilote qui plante sur commande, ça ne se trouve pas. Pour vérifier le banc lui-même, la
+/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash`, `hang`, ou bien
+/// `crash-if:TEXTE` et `hang-if:TEXTE` pour les seuls pipelines dont la source contient TEXTE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Simulation {
+    fault: &'static str,
+    marker: Option<String>,
+}
+
+impl Simulation {
+    pub const VARIABLE: &'static str = "PSOBENCH_SIMULATE";
+
+    pub fn from_env() -> Option<Simulation> {
+        Simulation::parse(&std::env::var(Simulation::VARIABLE).ok()?)
+    }
+
+    fn parse(text: &str) -> Option<Simulation> {
+        let (word, marker) = match text.split_once(':') {
+            Some((word, marker)) => (word, Some(marker.to_string())),
+            None => (text, None),
+        };
+        let fault = match (word, marker.is_some()) {
+            ("crash", false) | ("crash-if", true) => "crash",
+            ("hang", false) | ("hang-if", true) => "hang",
+            _ => return None,
+        };
+        Some(Simulation { fault, marker })
+    }
+
+    /// Ce que l'enfant chargé de cette source doit imiter, s'il doit imiter quelque chose.
+    fn fault_for(&self, source: &str) -> Option<&'static str> {
+        match &self.marker {
+            Some(marker) if !source.contains(marker.as_str()) => None,
+            _ => Some(self.fault),
+        }
+    }
+}
+
+pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration, simulation: Option<&Simulation>) -> Run {
+    let fault = simulation.and_then(|s| s.fault_for(&prepared.source_text));
+    let waited = wait(exe, &prepared.job_path, timeout, fault);
+    classify(prepared, timeout, waited)
+}
+
+fn wait(exe: &Path, job_path: &Path, timeout: Duration, fault: Option<&str>) -> Waited {
+    let mut command = Command::new(exe);
+    command.arg("--child").arg(job_path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // L'enfant ne lit que `crash` ou `hang` : c'est le parent qui décide pour qui.
+    command.env_remove(Simulation::VARIABLE);
+    if let Some(fault) = fault {
+        command.env(Simulation::VARIABLE, fault);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(e) => return Run { row: row(Status::Setup, None, format!("lancement du processus enfant : {e}"), None), validated: None },
+        Err(e) => return Waited::NotStarted(e.to_string()),
     };
 
     // Les deux sorties sont lues à part, pour qu'un enfant bavard ne se bloque pas sur un tube plein.
@@ -76,49 +118,75 @@ pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration) -> Run {
     };
     let stdout = read_out.join().unwrap_or_default();
     let stderr = read_err.join().unwrap_or_default();
+    match status {
+        Some(status) => Waited::Exited { code: status.code().unwrap_or(-1) as u32, stdout, stderr },
+        None => Waited::TimedOut,
+    }
+}
 
-    let Some(status) = status else {
-        let detail = format!("aucune réponse après {} s, processus arrêté", timeout.as_secs());
-        return Run { row: row(Status::Hung, None, detail, None), validated: None };
+/// Du code de sortie et des deux sorties de l'enfant à une ligne de résultat.
+pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
+    let row = |status: Status, signature: String, ms: Option<f64>, detail: String, message: Option<String>| Row {
+        name: prepared.job.name.clone(),
+        kind: kind_label(prepared.job.kind),
+        status,
+        signature,
+        ms,
+        detail,
+        message,
+        job: Some(prepared.job_path.display().to_string()),
     };
-    let code = status.code().unwrap_or(-1) as u32;
+    let setup = |detail: String, message: Option<String>| Run { row: row(Status::Setup, "setup".into(), None, detail, message), validated: None };
+
+    let (code, stdout, stderr) = match waited {
+        Waited::NotStarted(error) => return setup(format!("lancement du processus enfant : {error}"), None),
+        Waited::TimedOut => {
+            let detail = format!("aucune réponse après {} s, processus arrêté", timeout.as_secs());
+            return Run { row: row(Status::Hung, "hung".into(), None, detail, None), validated: None };
+        }
+        Waited::Exited { code, stdout, stderr } => (code, stdout, stderr),
+    };
 
     if code == 0 {
-        if let Some(outcome) = stdout.lines().rev().find_map(|line| serde_json::from_str::<Outcome>(line).ok()) {
-            let validated = Some(outcome.validated);
-            let error = || {
-                let hresult = outcome.hresult.clone().unwrap_or_default();
-                let named = u32::from_str_radix(hresult.trim_start_matches("0x"), 16).ok().and_then(hresult_name);
+        let Some(outcome) = stdout.lines().rev().find_map(|line| serde_json::from_str::<Outcome>(line).ok()) else {
+            return setup("réponse illisible du processus enfant".into(), Some(stdout));
+        };
+        let validated = Some(outcome.validated);
+        // Un refus ou une carte perdue : le code d'erreur, son nom, le message, puis ce que
+        // psobench a remarqué en préparant le pipeline, qui explique souvent le refus.
+        let error = |status: Status, word: &str| {
+            let hresult = outcome.hresult.unwrap_or(0);
+            let mut text = match hresult_name(hresult) {
+                Some(name) => format!("{name} (0x{hresult:08X})"),
+                None => format!("0x{hresult:08X}"),
+            };
+            if let Some(message) = outcome.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                text += &format!(" {message}");
+            }
+            if let Some(note) = &prepared.note {
+                text += &format!(" ; {note}");
+            }
+            row(status, format!("{word}:{hresult:08X}"), Some(outcome.ms), first_line(&text), Some(text))
+        };
+        let row = match outcome.status {
+            ChildStatus::Ok => row(Status::Ok, "ok".into(), Some(outcome.ms), prepared.note.clone().unwrap_or_default(), None),
+            ChildStatus::Refused => error(Status::Refused, "refused"),
+            ChildStatus::Lost => error(Status::Lost, "lost"),
+            ChildStatus::Setup => {
                 let message = outcome.message.clone().unwrap_or_default();
-                let mut text = match named {
-                    Some(name) => format!("{name} ({hresult}) {message}"),
-                    None => format!("{hresult} {message}"),
-                };
-                // Ce que psobench a remarqué en préparant le pipeline explique souvent le refus.
-                if let Some(note) = &prepared.note {
-                    text = format!("{} ; {note}", text.trim_end());
-                }
-                text
-            };
-            let run = match outcome.status.as_str() {
-                "ok" => row(Status::Ok, Some(outcome.ms), prepared.note.clone().unwrap_or_default(), None),
-                "refused" => row(Status::Refused, Some(outcome.ms), first_line(&error()), Some(error())),
-                "lost" => row(Status::Lost, Some(outcome.ms), first_line(&error()), Some(error())),
-                _ => {
-                    let message = outcome.message.clone().unwrap_or_default();
-                    row(Status::Setup, None, first_line(&message), Some(message))
-                }
-            };
-            return Run { row: run, validated };
-        }
+                row(Status::Setup, "setup".into(), None, first_line(&message), Some(message))
+            }
+        };
+        return Run { row, validated };
     }
 
     // Code 101 : c'est psobench lui-même qui a paniqué, pas le pilote.
     if code == 101 {
-        return Run { row: row(Status::Setup, None, format!("erreur interne de psobench : {}", first_line(&stderr)), Some(stderr)), validated: None };
+        return setup(format!("erreur interne de psobench : {}", first_line(&stderr)), Some(stderr));
     }
 
     let mut detail = format!("0x{code:08X}");
+    let mut signature = format!("crashed:{code:08X}");
     if let Some(name) = exception_name(code) {
         detail += &format!(" ({name})");
     }
@@ -126,16 +194,137 @@ pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration) -> Run {
         let field = |key: &str| line.split_whitespace().find_map(|token| token.strip_prefix(key));
         if let (Some(module), Some(offset)) = (field("module="), field("offset=")) {
             detail += &format!(" dans {module}+{offset}");
+            signature += &format!(":{module}");
         }
     }
-    Run { row: row(Status::Crashed, None, detail, None), validated: None }
+    Run { row: row(Status::Crashed, signature, None, detail, None), validated: None }
 }
 
-pub fn first_line(text: &str) -> String {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
-    let mut short: String = line.chars().take(150).collect();
-    if line.chars().count() > 150 {
-        short.push('…');
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::Job;
+    use std::path::PathBuf;
+
+    fn prepared(note: Option<&str>) -> Prepared {
+        Prepared {
+            job: Job {
+                name: "essai".into(),
+                kind: Kind::Compute,
+                luid_high: 0,
+                luid_low: 0,
+                root_signature: PathBuf::new(),
+                cs: None,
+                vs: None,
+                ps: None,
+                input_layout: Vec::new(),
+                rt_formats: Vec::new(),
+                validate: false,
+                disable_cache: false,
+            },
+            job_path: PathBuf::from("job.json"),
+            note: note.map(str::to_string),
+            source_text: String::new(),
+        }
     }
-    short
+
+    #[test]
+    fn a_simulation_is_for_every_pipeline_or_for_those_with_a_marker() {
+        let all = Simulation::parse("crash").unwrap();
+        assert_eq!(all.fault_for("n'importe quoi"), Some("crash"));
+        assert_eq!(Simulation::parse("hang").unwrap().fault_for(""), Some("hang"));
+
+        let marked = Simulation::parse("hang-if:WavePrefixSum").unwrap();
+        assert_eq!(marked.fault_for("x = WavePrefixSum(v);"), Some("hang"));
+        assert_eq!(marked.fault_for("x = WaveActiveSum(v);"), None);
+
+        // Le texte cherché peut contenir des deux-points.
+        assert_eq!(Simulation::parse("crash-if:a : b").unwrap().fault_for("float a : b;"), Some("crash"));
+    }
+
+    #[test]
+    fn an_unknown_simulation_is_ignored() {
+        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte"] {
+            assert_eq!(Simulation::parse(text), None, "{text}");
+        }
+    }
+
+    fn exited(code: u32, stdout: &str, stderr: &str) -> Waited {
+        Waited::Exited { code, stdout: stdout.into(), stderr: stderr.into() }
+    }
+
+    fn classified(note: Option<&str>, waited: Waited) -> Run {
+        classify(&prepared(note), Duration::from_secs(7), waited)
+    }
+
+    #[test]
+    fn a_created_pipeline_keeps_its_time_and_the_note() {
+        let answer = r#"{"status":"ok","ms":12.5,"hresult":null,"message":null,"validated":true}"#;
+        let run = classified(Some("vertex shader généré"), exited(0, answer, ""));
+        assert_eq!(run.row.status, Status::Ok);
+        assert_eq!(run.row.signature, "ok");
+        assert_eq!(run.row.ms, Some(12.5));
+        assert_eq!(run.row.detail, "vertex shader généré");
+        assert_eq!(run.validated, Some(true));
+    }
+
+    #[test]
+    fn a_refusal_names_the_error_and_adds_what_was_noticed() {
+        let answer = r#"{"status":"refused","ms":0.4,"hresult":2147942487,"message":"Paramètre incorrect.","validated":false}"#;
+        let run = classified(Some("les sorties ne couvrent pas les entrées"), exited(0, answer, ""));
+        assert_eq!(run.row.status, Status::Refused);
+        assert_eq!(run.row.signature, "refused:80070057");
+        assert_eq!(run.row.detail, "E_INVALIDARG (0x80070057) Paramètre incorrect. ; les sorties ne couvrent pas les entrées");
+        assert_eq!(run.validated, Some(false));
+    }
+
+    #[test]
+    fn a_lost_device_is_a_driver_fault_with_its_reason() {
+        let answer = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"message":null,"validated":false}"#;
+        let run = classified(None, exited(0, answer, ""));
+        assert_eq!(run.row.status, Status::Lost);
+        assert_eq!(run.row.signature, "lost:887A0005");
+        assert_eq!(run.row.detail, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
+    }
+
+    #[test]
+    fn a_crash_is_read_from_the_exit_code_and_the_tagged_line() {
+        let stderr = "bruit\nPSOBENCH-CRASH code=0xC0000005 module=amdxc64.dll offset=0x1A2B3C\n";
+        let run = classified(None, exited(0xC000_0005, "", stderr));
+        assert_eq!(run.row.status, Status::Crashed);
+        assert_eq!(run.row.signature, "crashed:C0000005:amdxc64.dll");
+        assert_eq!(run.row.detail, "0xC0000005 (violation d'accès) dans amdxc64.dll+0x1A2B3C");
+        assert_eq!(run.row.ms, None);
+    }
+
+    #[test]
+    fn a_crash_without_the_tagged_line_still_counts() {
+        // Un dépassement de pile ou un arrêt immédiat ne laisse pas le gestionnaire écrire.
+        let run = classified(None, exited(0xC000_0409, "", ""));
+        assert_eq!(run.row.status, Status::Crashed);
+        assert_eq!(run.row.signature, "crashed:C0000409");
+        assert_eq!(run.row.detail, "0xC0000409 (arrêt immédiat demandé par le module)");
+    }
+
+    #[test]
+    fn a_timeout_is_a_hang() {
+        let run = classified(None, Waited::TimedOut);
+        assert_eq!(run.row.status, Status::Hung);
+        assert_eq!(run.row.signature, "hung");
+        assert_eq!(run.row.detail, "aucune réponse après 7 s, processus arrêté");
+    }
+
+    #[test]
+    fn our_own_failures_are_not_blamed_on_the_driver() {
+        for waited in [
+            exited(101, "", "thread 'main' panicked at src/child.rs"),
+            exited(0, "pas du JSON", ""),
+            Waited::NotStarted("introuvable".into()),
+            exited(0, r#"{"status":"setup","ms":0.0,"hresult":null,"message":"carte introuvable","validated":false}"#, ""),
+        ] {
+            let run = classified(None, waited);
+            assert_eq!(run.row.status, Status::Setup);
+            assert!(!run.row.status.is_driver_fault());
+        }
+    }
 }

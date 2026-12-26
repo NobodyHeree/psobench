@@ -10,7 +10,9 @@ use crate::rootsig;
 
 // Valeurs de D3D_NAME utiles ici.
 const NAME_UNDEFINED: i32 = 0;
-const NAME_POSITION: i32 = 1;
+pub const NAME_POSITION: i32 = 1;
+const NAME_CLIP_DISTANCE: i32 = 2;
+const NAME_CULL_DISTANCE: i32 = 3;
 const NAME_VERTEX_ID: i32 = 6;
 const NAME_PRIMITIVE_ID: i32 = 7;
 const NAME_INSTANCE_ID: i32 = 8;
@@ -28,7 +30,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    fn parse(text: &str) -> Option<Stage> {
+    pub fn parse(text: &str) -> Option<Stage> {
         match text.to_ascii_lowercase().as_str() {
             "cs" => Some(Stage::Cs),
             "vs" => Some(Stage::Vs),
@@ -37,7 +39,7 @@ impl Stage {
         }
     }
 
-    fn prefix(self) -> &'static str {
+    pub fn prefix(self) -> &'static str {
         match self {
             Stage::Cs => "cs",
             Stage::Vs => "vs",
@@ -115,7 +117,7 @@ fn directives(text: &str) -> Directives {
     found
 }
 
-fn read_source(path: &Path) -> Result<String, String> {
+pub fn read_source(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
@@ -209,6 +211,19 @@ fn scalar(component: i32) -> &'static str {
     }
 }
 
+/// Le type HLSL d'un élément de signature, précision réduite comprise : le vertex shader doit
+/// déclarer `min16float` là où le pixel shader le lit ainsi, sans quoi les deux ne se lient pas.
+fn declared(component: i32, min_precision: i32) -> &'static str {
+    // D3D_MIN_PRECISION : flottants sur 16 puis 10 bits, entiers signés puis non signés sur 16 bits.
+    match min_precision {
+        1 => "min16float",
+        2 => "min10float",
+        4 => "min16int",
+        5 => "min16uint",
+        _ => scalar(component),
+    }
+}
+
 /// Format DXGI sur 32 bits par composante, selon le type et le nombre de composantes.
 fn vertex_format(component: i32, mask: u8) -> u32 {
     // R32, R32G32, R32G32B32, R32G32B32A32 en FLOAT, UINT puis SINT.
@@ -229,15 +244,46 @@ fn target_format(component: i32) -> u32 {
     }
 }
 
+/// Les modes d'interpolation qu'un flottant peut porter. Un vertex shader n'interpole rien : ils
+/// ne servent qu'à ranger ses sorties dans les mêmes registres que le pixel shader.
+const FLOAT_MODES: [&str; 6] = ["", "noperspective ", "centroid ", "noperspective centroid ", "sample ", "noperspective sample "];
+
+/// Le mode à donner à une sortie pour qu'elle tombe dans le registre où le pixel shader la lit.
+///
+/// dxc ne met dans un même registre que des éléments de même mode. Un registre qui tient un
+/// entier est donc tout entier `nointerpolation` ; chaque autre registre reçoit un mode à lui,
+/// pour que ses éléments ne glissent pas dans la place libre d'un voisin.
+fn steering(inputs: &[Param], element: &Param) -> &'static str {
+    let free = |p: &&Param| p.system == NAME_UNDEFINED;
+    let integer = |register: u32| inputs.iter().filter(free).any(|p| p.register == register && scalar(p.component) != "float");
+    if integer(element.register) {
+        return "nointerpolation ";
+    }
+    let mut earlier: Vec<u32> = Vec::new();
+    for p in inputs.iter().filter(free).take_while(|p| p.register != element.register) {
+        if !integer(p.register) && !earlier.contains(&p.register) {
+            earlier.push(p.register);
+        }
+    }
+    FLOAT_MODES[earlier.len() % FLOAT_MODES.len()]
+}
+
 /// Un vertex shader qui fournit, dans le même ordre, tout ce que le pixel shader lit.
-fn generated_vs(inputs: &[Param]) -> Result<String, String> {
+/// `steer` : ranger les sorties registre par registre, comme le pixel shader les attend.
+fn generated_vs(inputs: &[Param], steer: bool) -> Result<String, String> {
     let mut fields = String::new();
     let mut has_position = false;
     for (i, p) in inputs.iter().enumerate() {
         match p.system {
             NAME_UNDEFINED => {
                 let width = p.mask.count_ones().clamp(1, 4);
-                fields += &format!("    {}{width} v{i} : {}{};\n", scalar(p.component), p.semantic, p.index);
+                let mode = if steer { steering(inputs, p) } else { "" };
+                fields += &format!("    {mode}{}{width} v{i} : {}{};\n", declared(p.component, p.min_precision), p.semantic, p.index);
+            }
+            NAME_CLIP_DISTANCE | NAME_CULL_DISTANCE => {
+                let width = p.mask.count_ones().clamp(1, 4);
+                let name = if p.system == NAME_CLIP_DISTANCE { "SV_ClipDistance" } else { "SV_CullDistance" };
+                fields += &format!("    float{width} v{i} : {name}{};\n", p.index);
             }
             NAME_POSITION => {
                 has_position = true;
@@ -257,16 +303,23 @@ fn generated_vs(inputs: &[Param]) -> Result<String, String> {
 }
 
 /// Chaque entrée du pixel shader a-t-elle, au même registre, une sortie du vertex shader ?
-fn links(vs_outputs: &[Param], ps_inputs: &[Param]) -> bool {
-    ps_inputs.iter().filter(|p| matches!(p.system, NAME_UNDEFINED | NAME_POSITION)).all(|p| {
+pub fn links(vs_outputs: &[Param], ps_inputs: &[Param]) -> bool {
+    let from_vertex = |p: &&Param| matches!(p.system, NAME_UNDEFINED | NAME_POSITION | NAME_CLIP_DISTANCE | NAME_CULL_DISTANCE);
+    ps_inputs.iter().filter(from_vertex).all(|p| {
         vs_outputs.iter().any(|o| {
             o.semantic.eq_ignore_ascii_case(&p.semantic)
                 && o.index == p.index
                 && o.register == p.register
                 && o.component == p.component
+                && o.min_precision == p.min_precision
                 && o.mask & p.mask == p.mask
         })
     })
+}
+
+/// Un vertex shader seul ne forme un pipeline que s'il donne une position au rastériseur.
+pub fn writes_position(vs_outputs: &[Param]) -> bool {
+    vs_outputs.iter().any(|p| p.system == NAME_POSITION)
 }
 
 /// La disposition des sommets : une entrée par élément que l'assembleur doit fournir.
@@ -349,20 +402,35 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         let vs = match (&pipeline.vs, &ps) {
             (Some(source), ps) => {
                 let vs = compile(source)?;
-                if ps.as_ref().is_some_and(|ps| !links(&vs.outputs, &ps.inputs)) {
+                if !writes_position(&vs.outputs) {
+                    // Rien à rastériser : ce shader alimente une étape de géométrie ou de tessellation.
+                    const NO_POSITION: &str = "le vertex shader ne sort pas de SV_Position";
+                    if ps.is_none() {
+                        return Err(format!("{NO_POSITION} : il alimente une étape que psobench ne teste pas encore"));
+                    }
+                    note = Some(NO_POSITION.to_string());
+                } else if ps.as_ref().is_some_and(|ps| !links(&vs.outputs, &ps.inputs)) {
                     note = Some("les sorties du vertex shader ne couvrent pas les entrées du pixel shader".to_string());
                 }
                 vs
             }
             (None, Some(ps)) => {
-                let text = generated_vs(&ps.inputs)?;
-                save("vs_genere.hlsl", text.as_bytes())?;
                 let sm = pipeline.ps.as_ref().and_then(|s| s.sm.as_deref()).unwrap_or(ctx.sm);
-                let vs =
-                    compile_text("vs_genere.hlsl", &text, Stage::Vs, "main", sm, &[], None).map_err(|e| format!("vertex shader généré : {e}"))?;
-                if !links(&vs.outputs, &ps.inputs) {
-                    return Err("les entrées du pixel shader ne se laissent pas reproduire automatiquement : ajoute un fichier .vs.hlsl".into());
+                // D'abord au plus simple ; si les registres ne tombent pas juste, en les rangeant un par un.
+                let mut built = None;
+                for steer in [false, true] {
+                    let text = generated_vs(&ps.inputs, steer)?;
+                    let vs =
+                        compile_text("vs_genere.hlsl", &text, Stage::Vs, "main", sm, &[], None).map_err(|e| format!("vertex shader généré : {e}"))?;
+                    if links(&vs.outputs, &ps.inputs) {
+                        built = Some((text, vs));
+                        break;
+                    }
                 }
+                let Some((text, vs)) = built else {
+                    return Err("les entrées du pixel shader ne se laissent pas reproduire automatiquement : ajoute un fichier .vs.hlsl".into());
+                };
+                save("vs_genere.hlsl", text.as_bytes())?;
                 note = Some("vertex shader généré".to_string());
                 vs
             }
@@ -400,7 +468,7 @@ mod tests {
     const FLOAT: i32 = 3;
 
     fn param(semantic: &str, index: u32, register: u32, system: i32, component: i32, mask: u8) -> Param {
-        Param { semantic: semantic.into(), index, register, system, component, mask }
+        Param { semantic: semantic.into(), index, register, system, component, min_precision: 0, mask }
     }
 
     /// Un dossier vide et propre à ce test.
@@ -479,23 +547,77 @@ mod tests {
             param("MATERIAU", 2, 2, NAME_UNDEFINED, UINT, 0b0001),
             param("SV_IsFrontFace", 0, 3, NAME_IS_FRONT_FACE, UINT, 0b0001),
         ];
-        let text = generated_vs(&inputs).unwrap();
+        let text = generated_vs(&inputs, false).unwrap();
         let fields: Vec<&str> = text.lines().filter(|l| l.contains(" : ") && l.ends_with(';')).map(str::trim).collect();
         assert_eq!(fields, ["float4 v0 : SV_Position;", "float2 v1 : TEXCOORD0;", "uint1 v2 : MATERIAU2;"]);
     }
 
     #[test]
     fn a_position_is_added_when_the_pixel_shader_reads_none() {
-        let text = generated_vs(&[param("COULEUR", 0, 0, NAME_UNDEFINED, SINT, 0b0111)]).unwrap();
+        let text = generated_vs(&[param("COULEUR", 0, 0, NAME_UNDEFINED, SINT, 0b0111)], false).unwrap();
         assert!(text.contains("int3 v0 : COULEUR0;"));
         assert!(text.contains("float4 position : SV_Position;"));
     }
 
     #[test]
     fn an_input_only_a_real_vertex_shader_can_write_is_refused() {
-        // SV_ClipDistance (2) : rien ne permet de l'inventer.
-        let error = generated_vs(&[param("SV_ClipDistance", 0, 1, 2, FLOAT, 0b0001)]).unwrap_err();
+        // SV_RenderTargetArrayIndex (4) : rien ne permet de l'inventer.
+        let error = generated_vs(&[param("SV_RenderTargetArrayIndex", 0, 1, 4, UINT, 0b0001)], false).unwrap_err();
         assert!(error.contains(".vs.hlsl"), "{error}");
+    }
+
+    #[test]
+    fn the_generated_vertex_shader_follows_reduced_precision_and_clip_distances() {
+        let half = Param { min_precision: 1, ..param("COLOR", 0, 1, NAME_UNDEFINED, FLOAT, 0b1111) };
+        let short = Param { min_precision: 5, ..param("CAMERA", 0, 2, NAME_UNDEFINED, UINT, 0b0001) };
+        let clip = param("SV_ClipDistance", 0, 3, NAME_CLIP_DISTANCE, FLOAT, 0b0011);
+        let text = generated_vs(&[half.clone(), short, clip], false).unwrap();
+        for field in ["min16float4 v0 : COLOR0;", "min16uint1 v1 : CAMERA0;", "float2 v2 : SV_ClipDistance0;"] {
+            assert!(text.contains(field), "{field} manque dans :\n{text}");
+        }
+
+        // Pleine précision d'un côté, réduite de l'autre : D3D12 refuse de lier les deux.
+        let full = param("COLOR", 0, 1, NAME_UNDEFINED, FLOAT, 0b1111);
+        assert!(!links(std::slice::from_ref(&full), std::slice::from_ref(&half)));
+        assert!(links(std::slice::from_ref(&half), std::slice::from_ref(&half)));
+        // Une distance de découpe lue par le pixel shader doit sortir du vertex shader.
+        let clip = param("SV_ClipDistance", 0, 3, NAME_CLIP_DISTANCE, FLOAT, 0b0001);
+        assert!(!links(&[full], std::slice::from_ref(&clip)));
+    }
+
+    #[test]
+    fn steering_gives_each_register_the_mode_that_keeps_its_elements_together() {
+        // Les entrées d'un vrai pixel shader : DITHER partage le registre 3 avec des entiers.
+        let inputs = [
+            param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111),
+            param("TEXCOORD", 0, 1, NAME_UNDEFINED, FLOAT, 0b0011),
+            param("SLICE", 0, 2, NAME_UNDEFINED, UINT, 0b0001),
+            param("DITHER", 0, 2, NAME_UNDEFINED, FLOAT, 0b0010),
+            param("NORMAL", 0, 3, NAME_UNDEFINED, FLOAT, 0b0111),
+            param("FONDU", 0, 1, NAME_UNDEFINED, FLOAT, 0b0100),
+        ];
+        let fields = |steer: bool| -> Vec<String> {
+            let text = generated_vs(&inputs, steer).unwrap();
+            text.lines().filter(|l| l.contains(" : ") && l.ends_with(';')).map(|l| l.trim().to_string()).collect()
+        };
+        assert_eq!(fields(false)[3], "float1 v3 : DITHER0;");
+        assert_eq!(
+            fields(true),
+            [
+                "float4 v0 : SV_Position;",
+                "float2 v1 : TEXCOORD0;",
+                "nointerpolation uint1 v2 : SLICE0;",
+                "nointerpolation float1 v3 : DITHER0;",
+                "noperspective float3 v4 : NORMAL0;",
+                "float1 v5 : FONDU0;",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vertex_shader_needs_a_position_to_stand_alone() {
+        assert!(writes_position(&[param("SV_Position", 0, 0, NAME_POSITION, FLOAT, 0b1111)]));
+        assert!(!writes_position(&[param("POSITION", 0, 0, NAME_UNDEFINED, FLOAT, 0b0111)]));
     }
 
     #[test]

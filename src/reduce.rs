@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::plan::{self, Pipeline, Stage};
-use crate::report::{first_line, Status};
+use crate::report::{main_line, Status};
 use crate::{runner, Options, Session};
 
 /// Dit si le défaut est toujours là quand il ne reste que ces lignes (par leur rang dans la source).
@@ -186,7 +186,7 @@ pub fn command(options: &Options, session: &Session) -> Result<ExitCode, String>
     // Le défaut de départ : c'est lui, et lui seul, que la réduction doit garder.
     let baseline = match plan::prepare(&context, &pipeline) {
         Ok(prepared) => runner::execute(&session.exe, &prepared, timeout, session.simulation.as_ref()).row,
-        Err(message) => return Err(format!("ce shader ne compile pas : {}", first_line(&message))),
+        Err(message) => return Err(format!("ce shader ne compile pas : {}", main_line(&message))),
     };
     println!("Shader  : {} ({} ligne(s))", file.display(), lines.len());
     println!("Défaut  : {} {}", baseline.status.label(), baseline.detail);

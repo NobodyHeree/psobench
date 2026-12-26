@@ -73,6 +73,18 @@ impl Pipeline {
             Kind::Graphics
         }
     }
+
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        [&self.cs, &self.vs, &self.ps].into_iter().flatten()
+    }
+
+    pub fn source_mut(&mut self, stage: Stage) -> Option<&mut Source> {
+        match stage {
+            Stage::Cs => self.cs.as_mut(),
+            Stage::Vs => self.vs.as_mut(),
+            Stage::Ps => self.ps.as_mut(),
+        }
+    }
 }
 
 /// Ce qu'une ligne `// psobench: clé=valeur ...` en tête de fichier peut régler.
@@ -184,6 +196,8 @@ pub struct Prepared {
     pub job_path: PathBuf,
     /// Ce que la préparation a remarqué et qui aide à lire le résultat.
     pub note: Option<String>,
+    /// Le texte des sources du pipeline, bout à bout.
+    pub source_text: String,
 }
 
 fn scalar(component: i32) -> &'static str {
@@ -372,7 +386,8 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
     job.root_signature = save("racine.bin", &root)?;
     let json = serde_json::to_vec_pretty(&job).map_err(|e| e.to_string())?;
     let job_path = save("job.json", &json)?;
-    Ok(Prepared { job, job_path, note })
+    let source_text = pipeline.sources().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
+    Ok(Prepared { job, job_path, note, source_text })
 }
 
 #[cfg(test)]

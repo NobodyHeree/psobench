@@ -32,14 +32,59 @@ pub enum Waited {
     NotStarted(String),
 }
 
-pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration) -> Run {
-    let waited = wait(exe, &prepared.job_path, timeout);
+/// Un pilote qui plante sur commande, ça ne se trouve pas. Pour vérifier le banc lui-même, la
+/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash`, `hang`, ou bien
+/// `crash-if:TEXTE` et `hang-if:TEXTE` pour les seuls pipelines dont la source contient TEXTE.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Simulation {
+    fault: &'static str,
+    marker: Option<String>,
+}
+
+impl Simulation {
+    pub const VARIABLE: &'static str = "PSOBENCH_SIMULATE";
+
+    pub fn from_env() -> Option<Simulation> {
+        Simulation::parse(&std::env::var(Simulation::VARIABLE).ok()?)
+    }
+
+    fn parse(text: &str) -> Option<Simulation> {
+        let (word, marker) = match text.split_once(':') {
+            Some((word, marker)) => (word, Some(marker.to_string())),
+            None => (text, None),
+        };
+        let fault = match (word, marker.is_some()) {
+            ("crash", false) | ("crash-if", true) => "crash",
+            ("hang", false) | ("hang-if", true) => "hang",
+            _ => return None,
+        };
+        Some(Simulation { fault, marker })
+    }
+
+    /// Ce que l'enfant chargé de cette source doit imiter, s'il doit imiter quelque chose.
+    fn fault_for(&self, source: &str) -> Option<&'static str> {
+        match &self.marker {
+            Some(marker) if !source.contains(marker.as_str()) => None,
+            _ => Some(self.fault),
+        }
+    }
+}
+
+pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration, simulation: Option<&Simulation>) -> Run {
+    let fault = simulation.and_then(|s| s.fault_for(&prepared.source_text));
+    let waited = wait(exe, &prepared.job_path, timeout, fault);
     classify(prepared, timeout, waited)
 }
 
-fn wait(exe: &Path, job_path: &Path, timeout: Duration) -> Waited {
-    let spawned = Command::new(exe).arg("--child").arg(job_path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
-    let mut child = match spawned {
+fn wait(exe: &Path, job_path: &Path, timeout: Duration, fault: Option<&str>) -> Waited {
+    let mut command = Command::new(exe);
+    command.arg("--child").arg(job_path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // L'enfant ne lit que `crash` ou `hang` : c'est le parent qui décide pour qui.
+    command.env_remove(Simulation::VARIABLE);
+    if let Some(fault) = fault {
+        command.env(Simulation::VARIABLE, fault);
+    }
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(e) => return Waited::NotStarted(e.to_string()),
     };
@@ -179,6 +224,28 @@ mod tests {
             },
             job_path: PathBuf::from("job.json"),
             note: note.map(str::to_string),
+            source_text: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_simulation_is_for_every_pipeline_or_for_those_with_a_marker() {
+        let all = Simulation::parse("crash").unwrap();
+        assert_eq!(all.fault_for("n'importe quoi"), Some("crash"));
+        assert_eq!(Simulation::parse("hang").unwrap().fault_for(""), Some("hang"));
+
+        let marked = Simulation::parse("hang-if:WavePrefixSum").unwrap();
+        assert_eq!(marked.fault_for("x = WavePrefixSum(v);"), Some("hang"));
+        assert_eq!(marked.fault_for("x = WaveActiveSum(v);"), None);
+
+        // Le texte cherché peut contenir des deux-points.
+        assert_eq!(Simulation::parse("crash-if:a : b").unwrap().fault_for("float a : b;"), Some("crash"));
+    }
+
+    #[test]
+    fn an_unknown_simulation_is_ignored() {
+        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte"] {
+            assert_eq!(Simulation::parse(text), None, "{text}");
         }
     }
 

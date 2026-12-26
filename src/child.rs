@@ -141,7 +141,7 @@ fn build(job: &Job) -> Result<Outcome, String> {
         }
 
         // Pour vérifier le banc lui-même : l'enfant imite un pilote qui plante ou qui se bloque.
-        match std::env::var("PSOBENCH_SIMULATE").as_deref() {
+        match std::env::var(crate::runner::Simulation::VARIABLE).as_deref() {
             Ok("crash") => std::ptr::write_volatile(8usize as *mut u32, 1),
             Ok("hang") => loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));

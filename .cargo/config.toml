@@ -1,0 +1,5 @@
+# Avec la chaîne GNU, un autre gcc dans le PATH (Strawberry Perl, MSYS2...) peut être pris
+# comme éditeur de liens et produire des programmes qui plantent au démarrage. Ce réglage
+# impose celui que Rust fournit. Sans effet avec la chaîne MSVC.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

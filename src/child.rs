@@ -1,0 +1,276 @@
+//! Le processus enfant : il crée un seul pipeline, sur la carte demandée, puis s'arrête.
+//!
+//! C'est ici que le compilateur du pilote travaille. S'il plante ou se bloque, seul ce
+//! processus est perdu, et le parent sait quel pipeline en est la cause.
+
+use std::ffi::CString;
+use std::fmt::Write as _;
+use std::fs;
+use std::mem::ManuallyDrop;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use windows::core::{Interface, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Storage::FileSystem::WriteFile;
+use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+use windows::Win32::System::Diagnostics::Debug::*;
+use windows::Win32::System::LibraryLoader::*;
+
+use crate::job::{Job, Kind, Outcome};
+
+/// Début de la ligne que l'enfant écrit sur sa sortie d'erreur quand il plante.
+pub const CRASH_TAG: &str = "PSOBENCH-CRASH";
+
+pub fn main(job_path: Option<&String>) -> ExitCode {
+    // SAFETY: réglages du processus, faits avant tout autre fil d'exécution.
+    unsafe {
+        // Pas de fenêtre « ce programme a cessé de fonctionner » : le parent attend un code de sortie.
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+        SetUnhandledExceptionFilter(Some(on_crash));
+    }
+    let outcome = match job_path.ok_or_else(|| "chemin du travail manquant".to_string()).and_then(|p| load(p)) {
+        Ok(job) => build(&job).unwrap_or_else(|message| Outcome { status: "setup".into(), message: Some(message), ..Default::default() }),
+        Err(message) => Outcome { status: "setup".into(), message: Some(message), ..Default::default() },
+    };
+    println!("{}", serde_json::to_string(&outcome).unwrap_or_default());
+    ExitCode::SUCCESS
+}
+
+fn load(path: &str) -> Result<Job, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path} : {e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("{path} : {e}"))
+}
+
+/// Tampon sur la pile : le gestionnaire de plantage n'alloue rien.
+struct StackText {
+    bytes: [u8; 512],
+    len: usize,
+}
+
+impl std::fmt::Write for StackText {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let n = text.len().min(self.bytes.len() - self.len);
+        self.bytes[self.len..self.len + n].copy_from_slice(&text.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Écrit le code de l'exception et le module fautif, puis laisse Windows terminer le processus.
+unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
+    let mut text = StackText { bytes: [0; 512], len: 0 };
+    if !info.is_null() && !(*info).ExceptionRecord.is_null() {
+        let record = &*(*info).ExceptionRecord;
+        let address = record.ExceptionAddress as usize;
+        let mut module = HMODULE::default();
+        let mut path = [0u16; 260];
+        let (mut len, mut base) = (0usize, 0usize);
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module).is_ok() {
+            base = module.0 as usize;
+            len = (GetModuleFileNameW(Some(module), &mut path) as usize).min(path.len());
+        }
+        let start = path[..len].iter().rposition(|&c| c == b'\\' as u16).map_or(0, |i| i + 1);
+        let _ = write!(text, "{CRASH_TAG} code=0x{:08X} module=", record.ExceptionCode.0 as u32);
+        if start == len {
+            let _ = text.write_str("?");
+        }
+        for &c in &path[start..len] {
+            let _ = text.write_char(if c < 128 && c != b' ' as u16 { c as u8 as char } else { '_' });
+        }
+        let _ = writeln!(text, " offset=0x{:X}", address.wrapping_sub(base));
+    }
+    if let Ok(handle) = GetStdHandle(STD_ERROR_HANDLE) {
+        let _ = WriteFile(handle, Some(&text.bytes[..text.len]), None, None);
+    }
+    1 // EXCEPTION_EXECUTE_HANDLER : le code de sortie du processus sera celui de l'exception.
+}
+
+fn read(path: &Option<PathBuf>) -> Result<Vec<u8>, String> {
+    match path {
+        Some(path) => fs::read(path).map_err(|e| format!("{} : {e}", path.display())),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+    if bytes.is_empty() {
+        return D3D12_SHADER_BYTECODE::default();
+    }
+    D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+}
+
+fn build(job: &Job) -> Result<Outcome, String> {
+    // SAFETY: appels Direct3D 12 ; chaque pointeur passé désigne une donnée locale encore vivante.
+    unsafe {
+        let mut validated = false;
+        if job.validate {
+            let mut debug: Option<ID3D12Debug> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok() {
+                if let Some(debug) = debug {
+                    debug.EnableDebugLayer();
+                    validated = true;
+                }
+            }
+        }
+
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI : {e}"))?;
+        let adapter: IDXGIAdapter1 = factory
+            .EnumAdapterByLuid(LUID { LowPart: job.luid_low, HighPart: job.luid_high })
+            .map_err(|e| format!("carte introuvable : {e}"))?;
+        let mut device: Option<ID3D12Device2> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("création du périphérique : {e}"))?;
+        let device = device.ok_or("création du périphérique : aucun résultat")?;
+
+        // Sans cela, un pipeline déjà vu sort du cache et le compilateur du pilote ne travaille pas.
+        let mut cache_disabled = false;
+        if job.disable_cache {
+            if let Ok(device9) = device.cast::<ID3D12Device9>() {
+                let kinds = D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CACHE_FOR_DRIVER
+                    | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_D3D_CONVERSIONS
+                    | D3D12_SHADER_CACHE_KIND_FLAG_IMPLICIT_DRIVER_MANAGED;
+                cache_disabled = device9.ShaderCacheControl(kinds, D3D12_SHADER_CACHE_CONTROL_FLAG_DISABLE).is_ok();
+            }
+        }
+
+        // Pour vérifier le banc lui-même : l'enfant imite un pilote qui plante ou qui se bloque.
+        match std::env::var("PSOBENCH_SIMULATE").as_deref() {
+            Ok("crash") => std::ptr::write_volatile(8usize as *mut u32, 1),
+            Ok("hang") => loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            },
+            _ => {}
+        }
+
+        let root_bytes = fs::read(&job.root_signature).map_err(|e| format!("{} : {e}", job.root_signature.display()))?;
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &root_bytes).map_err(|e| format!("signature racine : {e}"))?;
+
+        let (result, ms) = match job.kind {
+            Kind::Compute => compute(&device, &root, job)?,
+            Kind::Graphics => graphics(&device, &root, job)?,
+        };
+
+        let mut outcome = Outcome { status: "ok".into(), ms, cache_disabled, validated, ..Default::default() };
+        if let Err(error) = result {
+            let lost = device.GetDeviceRemovedReason().is_err();
+            let mut message = messages(&device);
+            if message.is_empty() {
+                message = error.message().to_string();
+            }
+            outcome.status = if lost { "lost".into() } else { "refused".into() };
+            outcome.hresult = Some(format!("0x{:08X}", error.code().0 as u32));
+            outcome.message = Some(message);
+        }
+        Ok(outcome)
+    }
+}
+
+type Created = (windows::core::Result<ID3D12PipelineState>, f64);
+
+unsafe fn compute(device: &ID3D12Device2, root: &ID3D12RootSignature, job: &Job) -> Result<Created, String> {
+    let cs = read(&job.cs)?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root.clone())),
+        CS: bytecode(&cs),
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let result = device.CreateComputePipelineState(&desc);
+    Ok((result, start.elapsed().as_secs_f64() * 1000.0))
+}
+
+unsafe fn graphics(device: &ID3D12Device2, root: &ID3D12RootSignature, job: &Job) -> Result<Created, String> {
+    let vs = read(&job.vs)?;
+    let ps = read(&job.ps)?;
+    let names: Vec<CString> = job.input_layout.iter().map(|e| CString::new(e.semantic.as_str()).unwrap_or_default()).collect();
+    let elements: Vec<D3D12_INPUT_ELEMENT_DESC> = job
+        .input_layout
+        .iter()
+        .zip(&names)
+        .map(|(element, name)| D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: PCSTR(name.as_ptr().cast()),
+            SemanticIndex: element.index,
+            Format: DXGI_FORMAT(element.format as i32),
+            InputSlot: 0,
+            AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        })
+        .collect();
+
+    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC::default();
+    desc.pRootSignature = ManuallyDrop::new(Some(root.clone()));
+    desc.VS = bytecode(&vs);
+    desc.PS = bytecode(&ps);
+    for target in desc.BlendState.RenderTarget.iter_mut() {
+        target.SrcBlend = D3D12_BLEND_ONE;
+        target.DestBlend = D3D12_BLEND_ZERO;
+        target.BlendOp = D3D12_BLEND_OP_ADD;
+        target.SrcBlendAlpha = D3D12_BLEND_ONE;
+        target.DestBlendAlpha = D3D12_BLEND_ZERO;
+        target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        target.LogicOp = D3D12_LOGIC_OP_NOOP;
+        target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    }
+    desc.SampleMask = u32::MAX;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = true.into();
+    let stencil = D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+        StencilPassOp: D3D12_STENCIL_OP_KEEP,
+        StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+    };
+    desc.DepthStencilState.DepthEnable = true.into();
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+    desc.DepthStencilState.FrontFace = stencil;
+    desc.DepthStencilState.BackFace = stencil;
+    if !elements.is_empty() {
+        desc.InputLayout = D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
+    }
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = job.rt_formats.len().min(8) as u32;
+    for (slot, format) in desc.RTVFormats.iter_mut().zip(&job.rt_formats) {
+        *slot = DXGI_FORMAT(*format as i32);
+    }
+    desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    desc.SampleDesc = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+
+    let start = Instant::now();
+    let result = device.CreateGraphicsPipelineState(&desc);
+    Ok((result, start.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Les messages de la couche de débogage, quand `--validate` l'a activée.
+unsafe fn messages(device: &ID3D12Device2) -> String {
+    let Ok(queue) = device.cast::<ID3D12InfoQueue>() else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for index in 0..queue.GetNumStoredMessages().min(6) {
+        let mut size = 0usize;
+        let _ = queue.GetMessage(index, None, &mut size);
+        if size == 0 {
+            continue;
+        }
+        // Des u64 pour l'alignement de D3D12_MESSAGE.
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+        if queue.GetMessage(index, Some(message), &mut size).is_ok() {
+            let message = &*message;
+            if !message.pDescription.is_null() && message.DescriptionByteLength > 0 {
+                let bytes = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength);
+                lines.push(String::from_utf8_lossy(bytes).trim_end_matches('\0').trim().to_string());
+            }
+        }
+    }
+    lines.join(" | ")
+}

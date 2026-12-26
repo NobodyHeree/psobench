@@ -1,0 +1,268 @@
+//! psobench : banc de test de compilation de pipelines Direct3D 12.
+//!
+//! Le parent compile les shaders HLSL (dxc) et prépare chaque pipeline. La création du
+//! pipeline, là où le compilateur du pilote graphique travaille, se fait dans un processus
+//! enfant par pipeline : un plantage ou un blocage du pilote n'emporte que cet enfant.
+
+mod adapters;
+mod child;
+mod dxc;
+mod job;
+mod plan;
+mod report;
+mod rootsig;
+mod runner;
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use report::{Row, Status};
+
+const USAGE: &str = "\
+psobench : banc de test de compilation de pipelines Direct3D 12
+
+Utilisation :
+  psobench list
+      Liste les cartes graphiques et leur pilote.
+
+  psobench run <dossier> [options]
+      Compile chaque shader HLSL du dossier, puis crée son pipeline sur la carte
+      choisie, dans un processus séparé.
+
+Options de « run » :
+  --adapter <n|texte>   Carte à tester : numéro de « list » ou partie du nom
+                        (par défaut : la plus puissante)
+  --timeout <secondes>  Délai avant de déclarer un pipeline bloqué (par défaut : 60)
+  --sm <6_x>            Shader Model par défaut (par défaut : 6_6)
+  --dxc <chemin>        Dossier ou fichier de dxcompiler.dll
+  --out <dossier>       Dossier des binaires et du rapport (par défaut : psobench-out)
+  --validate            Active la couche de débogage D3D12, pour le motif des refus
+  --keep-cache          Laisse le cache de shaders du pilote répondre (par défaut,
+                        chaque shader reçoit un nom unique pour le contourner)
+
+Fichiers reconnus : nom.cs.hlsl (calcul), nom.vs.hlsl et nom.ps.hlsl (graphique).
+Un .ps.hlsl seul reçoit un vertex shader généré.
+";
+
+struct Options {
+    dir: PathBuf,
+    adapter: Option<String>,
+    timeout: u64,
+    sm: String,
+    dxc: Option<PathBuf>,
+    out: PathBuf,
+    validate: bool,
+    keep_cache: bool,
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut options = Options {
+        dir: PathBuf::new(),
+        adapter: None,
+        timeout: 60,
+        sm: "6_6".to_string(),
+        dxc: None,
+        out: PathBuf::from("psobench-out"),
+        validate: false,
+        keep_cache: false,
+    };
+    let mut dir = None;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let mut value = |name: &str| rest.next().cloned().ok_or_else(|| format!("{name} attend une valeur"));
+        match arg.as_str() {
+            "--adapter" => options.adapter = Some(value("--adapter")?),
+            "--timeout" => {
+                options.timeout = value("--timeout")?.parse().map_err(|_| "--timeout attend un nombre de secondes".to_string())?
+            }
+            "--sm" => options.sm = value("--sm")?.replace('.', "_"),
+            "--dxc" => options.dxc = Some(PathBuf::from(value("--dxc")?)),
+            "--out" => options.out = PathBuf::from(value("--out")?),
+            "--validate" => options.validate = true,
+            "--keep-cache" => options.keep_cache = true,
+            other if other.starts_with("--") => return Err(format!("option inconnue : {other}")),
+            other if dir.is_none() => dir = Some(PathBuf::from(other)),
+            other => return Err(format!("argument en trop : {other}")),
+        }
+    }
+    options.dir = dir.ok_or("il manque le dossier de shaders")?;
+    if !options.dir.is_dir() {
+        return Err(format!("{} n'est pas un dossier", options.dir.display()));
+    }
+    Ok(options)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--child") => child::main(args.get(1)),
+        Some("list") => list(),
+        Some("run") => match parse(&args[1..]).and_then(|options| run(&options)) {
+            Ok(code) => code,
+            Err(message) => {
+                eprintln!("psobench : {message}");
+                ExitCode::from(2)
+            }
+        },
+        _ => {
+            print!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn list() -> ExitCode {
+    match adapters::list() {
+        Ok(found) => {
+            for a in &found {
+                println!(
+                    "{:>2}  {}  [{} {:04X}:{:04X}]  {:.0} Go  pilote {}{}",
+                    a.index,
+                    a.name,
+                    a.vendor_name(),
+                    a.vendor,
+                    a.device,
+                    a.vram as f64 / (1u64 << 30) as f64,
+                    a.driver.as_deref().unwrap_or("inconnu"),
+                    if a.software { "  (logicielle)" } else { "" },
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("psobench : impossible de lister les cartes : {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Report<'a> {
+    tool: &'static str,
+    version: &'static str,
+    unix_time: u64,
+    adapter: &'a str,
+    vendor_id: String,
+    device_id: String,
+    driver: Option<&'a str>,
+    dxc: &'a str,
+    shader_model: &'a str,
+    /// Suffixe des points d'entrée pendant ce test. `null` : le cache du pilote a pu répondre.
+    entry_salt: Option<&'a str>,
+    debug_layer: bool,
+    results: &'a [Row],
+}
+
+/// Un suffixe différent à chaque lancement.
+fn new_salt() -> String {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+    let mixed = (nanos ^ (std::process::id() as u64).rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{:08x}", (mixed >> 32) as u32)
+}
+
+/// Le chemin tel qu'on le taperait depuis le dossier courant, quand c'est possible.
+fn short_path(path: &std::path::Path) -> String {
+    let relative = std::env::current_dir().ok().and_then(|here| path.strip_prefix(here).ok().map(|p| p.to_path_buf()));
+    relative.unwrap_or_else(|| path.to_path_buf()).display().to_string()
+}
+
+fn run(options: &Options) -> Result<ExitCode, String> {
+    let found = adapters::list().map_err(|e| format!("impossible de lister les cartes : {e}"))?;
+    let adapter = adapters::pick(&found, options.adapter.as_deref())?;
+    let dxc = dxc::Dxc::load(options.dxc.as_deref())?;
+    let (pipelines, notes) = plan::discover(&options.dir)?;
+    std::fs::create_dir_all(&options.out).map_err(|e| format!("{} : {e}", options.out.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("chemin de psobench : {e}"))?;
+
+    println!("Carte   : {} [{:04X}:{:04X}], pilote {}", adapter.name, adapter.vendor, adapter.device, adapter.driver.as_deref().unwrap_or("inconnu"));
+    println!("dxc     : {} ({})", dxc.version, short_path(&dxc.path));
+    println!("Dossier : {} ({} pipeline(s), Shader Model {})", options.dir.display(), pipelines.len(), options.sm.replace('_', "."));
+    for note in &notes {
+        println!("Note    : {note}");
+    }
+    println!();
+    if pipelines.is_empty() {
+        return Err("aucun shader reconnu dans ce dossier".into());
+    }
+
+    let salt = if options.keep_cache { None } else { Some(new_salt()) };
+    let context = plan::Context {
+        dxc: &dxc,
+        sm: &options.sm,
+        luid_high: adapter.luid_high,
+        luid_low: adapter.luid_low,
+        out: &options.out,
+        validate: options.validate,
+        disable_cache: !options.keep_cache,
+        salt: salt.as_deref(),
+    };
+    let width = pipelines.iter().map(|p| p.name.chars().count()).max().unwrap_or(8).max(8);
+    println!("  {:<width$}  {:<9}  {:<12}  {:>9}  détail", "pipeline", "type", "résultat", "temps");
+
+    let mut rows: Vec<Row> = Vec::new();
+    let mut validated: Option<bool> = None;
+    for pipeline in &pipelines {
+        let kind = runner::kind_label(pipeline.kind());
+        // Le nom d'abord : si le pilote se bloque, on voit sur quel pipeline.
+        print!("  {:<width$}  {:<9}  ", pipeline.name, kind);
+        let _ = std::io::stdout().flush();
+        let row = match plan::prepare(&context, pipeline) {
+            Ok(prepared) => {
+                let run = runner::execute(&exe, &prepared, Duration::from_secs(options.timeout));
+                if let Some(state) = run.validated {
+                    validated = Some(validated.unwrap_or(true) && state);
+                }
+                run.row
+            }
+            Err(message) => Row {
+                name: pipeline.name.clone(),
+                kind,
+                status: Status::Skipped,
+                ms: None,
+                detail: runner::first_line(&message),
+                message: Some(message),
+                job: None,
+            },
+        };
+        println!("{:<12}  {:>9}  {}", row.status.label(), report::milliseconds(row.ms), row.detail);
+        rows.push(row);
+    }
+
+    println!();
+    println!("Bilan : {}", report::summary(&rows));
+    match &salt {
+        Some(salt) => println!("Cache contourné : les points d'entrée portent le suffixe _{salt}, le pilote ne les a donc jamais vus."),
+        None => println!("Cache conservé (--keep-cache) : un pipeline déjà vu peut sortir du cache du pilote sans être recompilé."),
+    }
+    if options.validate && validated == Some(false) {
+        println!("Couche de débogage absente : installe « Outils graphiques » dans les fonctionnalités facultatives de Windows pour que --validate explique les refus.");
+    }
+    for row in rows.iter().filter(|r| r.status.is_driver_fault()) {
+        if let Some(job) = &row.job {
+            println!("Rejouer {} : psobench --child \"{job}\"", row.name);
+        }
+    }
+
+    let report = Report {
+        tool: "psobench",
+        version: env!("CARGO_PKG_VERSION"),
+        unix_time: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        adapter: &adapter.name,
+        vendor_id: format!("{:04X}", adapter.vendor),
+        device_id: format!("{:04X}", adapter.device),
+        driver: adapter.driver.as_deref(),
+        dxc: &dxc.version,
+        shader_model: &options.sm,
+        entry_salt: salt.as_deref(),
+        debug_layer: options.validate && validated == Some(true),
+        results: &rows,
+    };
+    let path = options.out.join("rapport.json");
+    let json = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| format!("{} : {e}", path.display()))?;
+    println!("Rapport : {}", path.display());
+
+    Ok(if rows.iter().any(|r| r.status.is_driver_fault()) { ExitCode::FAILURE } else { ExitCode::SUCCESS })
+}

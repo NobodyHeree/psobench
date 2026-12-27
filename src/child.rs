@@ -140,17 +140,41 @@ fn build(job: &Job) -> Result<Outcome, String> {
             }
         }
 
-        // Pour vérifier le banc lui-même : l'enfant imite un pilote qui plante ou qui se bloque.
-        match std::env::var(crate::runner::Simulation::VARIABLE).as_deref() {
-            Ok("crash") => std::ptr::write_volatile(8usize as *mut u32, 1),
-            Ok("hang") => loop {
+        // Pour vérifier le banc lui-même : l'enfant imite un pilote qui plante, qui se bloque ou
+        // qui perd la carte.
+        let simulated = std::env::var(crate::runner::Simulation::VARIABLE).ok();
+        match simulated.as_deref() {
+            Some("crash") => std::ptr::write_volatile(8usize as *mut u32, 1),
+            Some("hang") => loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             },
             _ => {}
         }
 
         let root_bytes = fs::read(&job.root_signature).map_err(|e| format!("{} : {e}", job.root_signature.display()))?;
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &root_bytes).map_err(|e| format!("signature racine : {e}"))?;
+        let root: ID3D12RootSignature = match device.CreateRootSignature(0, &root_bytes) {
+            Ok(root) => root,
+            Err(error) => {
+                // Une carte perdue avant le pipeline reste une carte perdue, pas un essai manqué.
+                let Some(reason) = removed_reason(&device) else {
+                    return Err(format!("signature racine : {error}"));
+                };
+                return Ok(Outcome {
+                    status: ChildStatus::Lost,
+                    hresult: Some(error.code().0 as u32),
+                    removed_reason: Some(reason),
+                    message: Some(format!("à la création de la signature racine : {}", error.message())),
+                    validated,
+                    ..Default::default()
+                });
+            }
+        };
+
+        // La carte perdue, elle, s'imite au moment du pipeline : Direct3D déclare perdu le
+        // périphérique de ce processus, et rien n'est demandé au pilote.
+        if simulated.as_deref() == Some("lost") {
+            device.cast::<ID3D12Device5>().map_err(|e| format!("simulation d'une carte perdue : {e}"))?.RemoveDevice();
+        }
 
         let (result, ms) = match job.kind {
             Kind::Compute => compute(&device, &root, job)?,
@@ -160,17 +184,25 @@ fn build(job: &Job) -> Result<Outcome, String> {
 
         let mut outcome = Outcome { status: ChildStatus::Ok, ms, validated, ..Default::default() };
         if let Err(error) = result {
-            let lost = device.GetDeviceRemovedReason().is_err();
+            // Une carte perdue le dit ici, et dit pourquoi : bloquée, réinitialisée, erreur
+            // interne du pilote. L'appel raté, lui, ne rend le plus souvent que « carte retirée ».
+            let removed = removed_reason(&device);
             let mut message = messages(&device);
             if message.is_empty() {
                 message = error.message().to_string();
             }
-            outcome.status = if lost { ChildStatus::Lost } else { ChildStatus::Refused };
+            outcome.status = if removed.is_some() { ChildStatus::Lost } else { ChildStatus::Refused };
             outcome.hresult = Some(error.code().0 as u32);
+            outcome.removed_reason = removed;
             outcome.message = Some(message);
         }
         Ok(outcome)
     }
+}
+
+/// Pourquoi la carte est perdue, d'après Direct3D. `None` : elle ne l'est pas.
+unsafe fn removed_reason(device: &ID3D12Device2) -> Option<u32> {
+    device.GetDeviceRemovedReason().err().map(|reason| reason.code().0 as u32)
 }
 
 type Created = (windows::core::Result<ID3D12PipelineState>, f64);

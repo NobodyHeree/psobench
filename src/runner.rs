@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::child::CRASH_TAG;
 use crate::job::{ChildStatus, Kind, Outcome};
 use crate::plan::Prepared;
-use crate::report::{exception_name, first_line, hresult_name, Row, Status};
+use crate::report::{exception_name, first_line, hresult_text, RemovedReason, Row, Status};
 
 pub struct Run {
     pub row: Row,
@@ -34,8 +34,9 @@ pub enum Waited {
 }
 
 /// Un pilote qui plante sur commande, ça ne se trouve pas. Pour vérifier le banc lui-même, la
-/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash`, `hang`, ou bien
-/// `crash-if:TEXTE` et `hang-if:TEXTE` pour les seuls pipelines dont la source contient TEXTE.
+/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash`, `hang`, `lost`, ou bien
+/// `crash-if:TEXTE`, `hang-if:TEXTE` et `lost-if:TEXTE` pour les seuls pipelines dont la source
+/// contient TEXTE.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Simulation {
     fault: &'static str,
@@ -57,6 +58,7 @@ impl Simulation {
         let fault = match (word, marker.is_some()) {
             ("crash", false) | ("crash-if", true) => "crash",
             ("hang", false) | ("hang-if", true) => "hang",
+            ("lost", false) | ("lost-if", true) => "lost",
             _ => return None,
         };
         Some(Simulation { fault, marker })
@@ -80,7 +82,7 @@ pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration, simulation: O
 fn wait(exe: &Path, job_path: &Path, timeout: Duration, fault: Option<&str>) -> Waited {
     let mut command = Command::new(exe);
     command.arg("--child").arg(job_path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // L'enfant ne lit que `crash` ou `hang` : c'est le parent qui décide pour qui.
+    // L'enfant ne lit que `crash`, `hang` ou `lost` : c'est le parent qui décide pour qui.
     command.env_remove(Simulation::VARIABLE);
     if let Some(fault) = fault {
         command.env(Simulation::VARIABLE, fault);
@@ -134,6 +136,7 @@ pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
         signature,
         ms,
         detail,
+        removed_reason: None,
         message,
         job: Some(prepared.job_path.display().to_string()),
     };
@@ -157,17 +160,23 @@ pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
         // psobench a remarqué en préparant le pipeline, qui explique souvent le refus.
         let error = |status: Status, word: &str| {
             let hresult = outcome.hresult.unwrap_or(0);
-            let mut text = match hresult_name(hresult) {
-                Some(name) => format!("{name} (0x{hresult:08X})"),
-                None => format!("0x{hresult:08X}"),
-            };
+            let mut text = hresult_text(hresult);
+            // Pour une carte perdue, la raison que Direct3D en donne, quand elle dit autre chose
+            // que l'appel raté. Le rapport, lui, la garde dans tous les cas.
+            let removed = outcome.removed_reason.filter(|_| status == Status::Lost);
+            if let Some(reason) = removed.filter(|&reason| reason != hresult) {
+                text += &format!(", raison : {}", hresult_text(reason));
+            }
             if let Some(message) = outcome.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
                 text += &format!(" {message}");
             }
             if let Some(note) = &prepared.note {
                 text += &format!(" ; {note}");
             }
-            row(status, format!("{word}:{hresult:08X}"), Some(outcome.ms), first_line(&text), Some(text))
+            Row {
+                removed_reason: removed.map(RemovedReason::of),
+                ..row(status, format!("{word}:{hresult:08X}"), Some(outcome.ms), first_line(&text), Some(text))
+            }
         };
         let row = match outcome.status {
             ChildStatus::Ok => row(Status::Ok, "ok".into(), Some(outcome.ms), prepared.note.clone().unwrap_or_default(), None),
@@ -236,6 +245,8 @@ mod tests {
         let all = Simulation::parse("crash").unwrap();
         assert_eq!(all.fault_for("n'importe quoi"), Some("crash"));
         assert_eq!(Simulation::parse("hang").unwrap().fault_for(""), Some("hang"));
+        assert_eq!(Simulation::parse("lost").unwrap().fault_for(""), Some("lost"));
+        assert_eq!(Simulation::parse("lost-if:Texture").unwrap().fault_for("Texture2D t;"), Some("lost"));
 
         let marked = Simulation::parse("hang-if:WavePrefixSum").unwrap();
         assert_eq!(marked.fault_for("x = WavePrefixSum(v);"), Some("hang"));
@@ -247,7 +258,7 @@ mod tests {
 
     #[test]
     fn an_unknown_simulation_is_ignored() {
-        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte"] {
+        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte", "lost-if", "lost:texte"] {
             assert_eq!(Simulation::parse(text), None, "{text}");
         }
     }
@@ -283,11 +294,51 @@ mod tests {
 
     #[test]
     fn a_lost_device_is_a_driver_fault_with_its_reason() {
-        let answer = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"message":null,"validated":false}"#;
+        // L'appel raté ne dit que « carte retirée ». La raison, elle, dit que la carte s'est bloquée.
+        let answer = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"removed_reason":2289696774,"message":null,"validated":false}"#;
         let run = classified(None, exited(0, answer, ""));
         assert_eq!(run.row.status, Status::Lost);
+        assert!(run.row.status.is_driver_fault());
         assert_eq!(run.row.signature, "lost:887A0005");
+        assert_eq!(run.row.detail, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005), raison : DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
+        assert_eq!(run.row.removed_reason, Some(RemovedReason { code: "0x887A0006".into(), name: Some("DXGI_ERROR_DEVICE_HUNG") }));
+    }
+
+    #[test]
+    fn a_reason_that_repeats_the_error_is_kept_but_not_shown_twice() {
+        let answer = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"removed_reason":2289696773,"message":"Carte retirée.","validated":false}"#;
+        let run = classified(Some("vertex shader généré"), exited(0, answer, ""));
+        assert_eq!(run.row.detail, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005) Carte retirée. ; vertex shader généré");
+        assert_eq!(run.row.removed_reason, Some(RemovedReason::of(0x887A_0005)));
+    }
+
+    #[test]
+    fn a_reason_without_a_name_is_kept_as_its_code() {
+        let answer = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"removed_reason":2289697023,"message":null,"validated":false}"#;
+        let run = classified(None, exited(0, answer, ""));
+        assert_eq!(run.row.detail, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005), raison : 0x887A00FF");
+        assert_eq!(run.row.removed_reason, Some(RemovedReason { code: "0x887A00FF".into(), name: None }));
+    }
+
+    #[test]
+    fn an_answer_without_a_reason_is_still_read() {
+        // La réponse d'un enfant d'avant ce champ : la carte est perdue, sans qu'on sache pourquoi.
+        let old = r#"{"status":"lost","ms":3.0,"hresult":2289696773,"message":null,"validated":false}"#;
+        let run = classified(None, exited(0, old, ""));
+        assert_eq!((run.row.status, run.row.removed_reason.clone()), (Status::Lost, None));
         assert_eq!(run.row.detail, "DXGI_ERROR_DEVICE_REMOVED (0x887A0005)");
+
+        // Un refus n'a pas de raison à garder.
+        let refused = r#"{"status":"refused","ms":0.4,"hresult":2147942487,"removed_reason":null,"message":null,"validated":false}"#;
+        assert_eq!(classified(None, exited(0, refused, "")).row.removed_reason, None);
+    }
+
+    #[test]
+    fn the_child_writes_the_reason_in_its_answer() {
+        let outcome = Outcome { status: ChildStatus::Lost, hresult: Some(0x887A_0005), removed_reason: Some(0x887A_0020), ..Default::default() };
+        let line = serde_json::to_string(&outcome).unwrap();
+        assert!(line.contains(r#""removed_reason":2289696800"#), "{line}");
+        assert_eq!(serde_json::from_str::<Outcome>(&line).unwrap(), outcome);
     }
 
     #[test]

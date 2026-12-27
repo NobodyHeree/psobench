@@ -297,6 +297,7 @@ fn run(options: &Options, session: &Session) -> Result<ExitCode, String> {
                 signature: "skipped".into(),
                 ms: None,
                 detail: report::main_line(&message),
+                removed_reason: None,
                 message: Some(message),
                 job: None,
             },

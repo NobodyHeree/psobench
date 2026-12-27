@@ -67,6 +67,10 @@ pub struct Outcome {
     /// Durée du seul appel de création du pipeline, en millisecondes.
     pub ms: f64,
     pub hresult: Option<u32>,
+    /// Pourquoi la carte est perdue : le code que `GetDeviceRemovedReason` a rendu.
+    /// `None` tant qu'elle ne l'est pas.
+    #[serde(default)]
+    pub removed_reason: Option<u32>,
     pub message: Option<String>,
     /// La couche de débogage a-t-elle pu être activée ?
     pub validated: bool,

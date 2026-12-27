@@ -107,6 +107,33 @@ fn only_the_marked_pipeline_is_faulty() {
 }
 
 #[test]
+fn a_lost_device_is_reported_with_the_reason_direct3d_gives() {
+    let shaders = folder("perdue-shaders");
+    fs::write(shaders.join("sain.cs.hlsl"), SIMPLE).unwrap();
+    fs::write(shaders.join("fautif.cs.hlsl"), SIMPLE.replace("id.x;", "id.x + 12345;")).unwrap();
+    let out = folder("perdue");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], Some("lost-if:12345"));
+
+    // Une carte perdue est un défaut du pilote : le lancement échoue, et le pipeline se rejoue.
+    assert_eq!(run.code, 1, "{}", run.text);
+    assert!(run.row("fautif").contains("CARTE PERDUE") && run.row("fautif").contains("0x887A"), "{}", run.text);
+    assert!(run.row("sain").contains("réussi"), "{}", run.text);
+    assert!(run.text.contains("Bilan : 1 réussi(s), 1 carte perdue") && run.text.contains("Rejouer fautif"), "{}", run.text);
+
+    // Le rapport garde ce que GetDeviceRemovedReason a rendu, code et nom, et rien pour un pipeline créé.
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(out.join("rapport.json")).unwrap()).unwrap();
+    let result = |name: &str| report["results"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+    let lost = result("fautif");
+    assert_eq!(lost["status"], "lost");
+    assert!(lost["signature"].as_str().is_some_and(|s| s.starts_with("lost:887A")), "{lost}");
+    let reason = &lost["removed_reason"];
+    let known = ["0x887A0005", "0x887A0006", "0x887A0007", "0x887A0020"];
+    assert!(reason["code"].as_str().is_some_and(|code| known.contains(&code)), "{lost}");
+    assert!(reason["name"].as_str().is_some_and(|name| name.starts_with("DXGI_ERROR_")), "{lost}");
+    assert!(result("sain")["removed_reason"].is_null());
+}
+
+#[test]
 fn a_shader_that_does_not_compile_is_skipped_and_the_rest_still_runs() {
     let shaders = folder("faute-shaders");
     fs::write(shaders.join("bon.cs.hlsl"), SIMPLE).unwrap();

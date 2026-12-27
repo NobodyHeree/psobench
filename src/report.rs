@@ -40,6 +40,29 @@ impl Status {
     }
 }
 
+/// Pourquoi la carte a été perdue : ce que `GetDeviceRemovedReason` a rendu.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct RemovedReason {
+    /// Le code tel que Direct3D l'a rendu, en hexadécimal : `0x887A0006`.
+    pub code: String,
+    /// Son nom, quand psobench le connaît : `DXGI_ERROR_DEVICE_HUNG`.
+    pub name: Option<&'static str>,
+}
+
+impl RemovedReason {
+    pub fn of(code: u32) -> RemovedReason {
+        RemovedReason { code: format!("0x{code:08X}"), name: hresult_name(code) }
+    }
+}
+
+/// Un code d'erreur tel qu'une ligne de résultat le montre : son nom s'il en a un, et sa valeur.
+pub fn hresult_text(code: u32) -> String {
+    match hresult_name(code) {
+        Some(name) => format!("{name} (0x{code:08X})"),
+        None => format!("0x{code:08X}"),
+    }
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Row {
     pub name: String,
@@ -50,6 +73,8 @@ pub struct Row {
     pub signature: String,
     pub ms: Option<f64>,
     pub detail: String,
+    /// Pour une carte perdue, la raison que Direct3D en donne. `null` pour tout autre résultat.
+    pub removed_reason: Option<RemovedReason>,
     /// Le message complet, quand `detail` n'en garde que la première ligne.
     pub message: Option<String>,
     /// Le fichier à rejouer avec `psobench --child`.
@@ -135,7 +160,17 @@ mod tests {
     use super::*;
 
     fn row(status: Status) -> Row {
-        Row { name: "p".into(), kind: "calcul", status, signature: String::new(), ms: None, detail: String::new(), message: None, job: None }
+        Row {
+            name: "p".into(),
+            kind: "calcul",
+            status,
+            signature: String::new(),
+            ms: None,
+            detail: String::new(),
+            removed_reason: None,
+            message: None,
+            job: None,
+        }
     }
 
     #[test]
@@ -178,6 +213,25 @@ mod tests {
         let short = first_line(&long);
         assert_eq!(short.chars().count(), 151);
         assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn the_report_keeps_the_exact_reason_a_device_was_lost() {
+        assert_eq!(RemovedReason::of(0x887A_0006), RemovedReason { code: "0x887A0006".into(), name: Some("DXGI_ERROR_DEVICE_HUNG") });
+        // Un code que psobench ne sait pas nommer est gardé quand même, tel quel.
+        assert_eq!(RemovedReason::of(0x887A_00FF), RemovedReason { code: "0x887A00FF".into(), name: None });
+
+        let lost = Row { removed_reason: Some(RemovedReason::of(0x887A_0020)), ..row(Status::Lost) };
+        let json = serde_json::to_value(&lost).unwrap();
+        assert_eq!(json["status"], "lost");
+        assert_eq!(json["removed_reason"], serde_json::json!({ "code": "0x887A0020", "name": "DXGI_ERROR_DRIVER_INTERNAL_ERROR" }));
+        assert!(serde_json::to_value(row(Status::Refused)).unwrap()["removed_reason"].is_null());
+    }
+
+    #[test]
+    fn a_code_is_shown_with_its_name_when_it_has_one() {
+        assert_eq!(hresult_text(0x887A_0007), "DXGI_ERROR_DEVICE_RESET (0x887A0007)");
+        assert_eq!(hresult_text(0x1234_5678), "0x12345678");
     }
 
     #[test]

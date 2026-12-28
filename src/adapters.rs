@@ -97,13 +97,20 @@ pub fn locate(adapters: &[Adapter], luid: (i32, u32), vendor: u32, device: u32) 
     }
 }
 
-/// `None` : la première carte matérielle. Un nombre : son rang dans `list`. Un texte : une partie du nom.
+/// `None` : la carte matérielle qui a le plus de mémoire vidéo. Un nombre : son rang dans `list`.
+/// Un texte : une partie du nom.
 ///
 /// Un nombre trop long pour être un rang, sans carte à ce rang, est un texte comme un autre :
 /// `7900` désigne la carte dont le nom le contient.
 pub fn pick<'a>(adapters: &'a [Adapter], wanted: Option<&str>) -> Result<&'a Adapter, String> {
     match wanted {
-        None => adapters.iter().find(|a| !a.software).ok_or_else(|| "aucune carte graphique matérielle".to_string()),
+        // L'ordre de DXGI ne suffit pas : selon la machine et ses réglages, la puce intégrée au
+        // processeur y passe devant la carte dédiée. La mémoire vidéo les départage. À mémoire
+        // égale, la première de la liste : `max_by_key` garde la dernière, d'où le retournement.
+        None => {
+            let hardware = adapters.iter().filter(|a| !a.software);
+            hardware.rev().max_by_key(|a| a.vram).ok_or_else(|| "aucune carte graphique matérielle".to_string())
+        }
         Some(text) => {
             if let Ok(index) = text.parse::<usize>() {
                 if let Some(adapter) = adapters.get(index) {
@@ -140,10 +147,26 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_the_first_hardware_card() {
-        assert_eq!(pick(&cards(), None).unwrap().index, 1);
-        assert!(pick(&cards()[..1], None).is_err(), "une carte logicielle ne se choisit pas toute seule");
+    fn the_default_is_the_hardware_card_with_the_most_video_memory() {
+        // L'ordre de DXGI sur une machine à deux cartes : ici la puce intégrée vient d'abord.
+        let mut cards = vec![
+            adapter(0, "AMD Radeon(TM) Graphics", false),
+            adapter(1, "AMD Radeon RX 7900 XTX", false),
+            adapter(2, "Microsoft Basic Render Driver", true),
+        ];
+        (cards[0].vram, cards[1].vram) = (512 << 20, 24 << 30);
+        assert_eq!(pick(&cards, None).unwrap().index, 1);
+
+        // Une carte logicielle ne se choisit pas toute seule, quelle que soit la mémoire qu'elle annonce.
+        cards[2].vram = 64 << 30;
+        assert_eq!(pick(&cards, None).unwrap().index, 1);
+        assert!(pick(&cards[2..], None).is_err());
         assert!(pick(&[], None).is_err());
+
+        // À mémoire égale, la première de la liste.
+        cards[0].vram = 24 << 30;
+        assert_eq!(pick(&cards, None).unwrap().index, 0);
+        assert_eq!(pick(&self::cards(), None).unwrap().index, 1, "aucune mémoire annoncée : la première carte matérielle");
     }
 
     #[test]

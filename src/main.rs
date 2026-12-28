@@ -45,7 +45,8 @@ Utilisation :
 
 Options :
   --adapter <n|texte>   Carte à tester : numéro de « list » ou partie du nom,
-                        « 7900 » compris (par défaut : la plus puissante)
+                        « 7900 » compris (par défaut : la carte matérielle qui a
+                        le plus de mémoire vidéo, marquée dans « list »)
   --timeout <secondes>  Délai avant de déclarer un pipeline bloqué (par défaut : 60)
   --sm <6_x>            Shader Model par défaut (par défaut : 6_6)
   --dxc <chemin>        Dossier ou fichier de dxcompiler.dll
@@ -204,9 +205,11 @@ fn main() -> ExitCode {
 fn list() -> ExitCode {
     match adapters::list() {
         Ok(found) => {
+            // La carte qu'un test prend quand on ne lui en désigne aucune.
+            let default = adapters::pick(&found, None).ok().map(|a| a.index);
             for a in &found {
                 println!(
-                    "{:>2}  {}  [{} {:04X}:{:04X}]  {:.0} Go  pilote {}{}",
+                    "{:>2}  {}  [{} {:04X}:{:04X}]  {:.0} Go  pilote {}{}{}",
                     a.index,
                     a.name,
                     a.vendor_name(),
@@ -215,6 +218,7 @@ fn list() -> ExitCode {
                     a.vram as f64 / (1u64 << 30) as f64,
                     a.driver.as_deref().unwrap_or("inconnu"),
                     if a.software { "  (logicielle)" } else { "" },
+                    if default == Some(a.index) { "  (par défaut)" } else { "" },
                 );
             }
             ExitCode::SUCCESS

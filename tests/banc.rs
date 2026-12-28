@@ -78,6 +78,21 @@ fn the_examples_are_tried_one_by_one_and_reported() {
 }
 
 #[test]
+fn list_marks_the_card_taken_by_default() {
+    let run = psobench(&["list"], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+    let lines: Vec<&str> = run.text.lines().collect();
+    assert!(lines.iter().any(|line| line.contains(SOFTWARE) && line.contains("(logicielle)")), "{}", run.text);
+
+    // Une seule carte est prise par défaut, et jamais la carte logicielle. Sur une machine sans
+    // carte matérielle, aucune ne l'est.
+    let hardware = lines.iter().filter(|line| !line.contains("(logicielle)")).count();
+    let marked: Vec<&&str> = lines.iter().filter(|line| line.contains("(par défaut)")).collect();
+    assert_eq!(marked.len(), hardware.min(1), "{}", run.text);
+    assert!(marked.iter().all(|line| !line.contains("(logicielle)")), "{}", run.text);
+}
+
+#[test]
 fn a_crash_is_reported_with_its_module_and_fails_the_run() {
     let shaders = folder("plantage-shaders");
     fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();

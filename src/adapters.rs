@@ -30,6 +30,13 @@ impl Adapter {
     }
 }
 
+/// Une carte logicielle se reconnaît au drapeau que DXGI lui met, mais il ne le met pas toujours :
+/// sur une machine sans carte graphique, le rendu logiciel de Microsoft (« Basic Render Driver »,
+/// 1414:008C) arrive sans lui. Son identité suffit alors.
+fn is_software(flags: u32, vendor: u32, device: u32) -> bool {
+    flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (vendor, device) == (0x1414, 0x008C)
+}
+
 /// Les cartes à choisir : une ligne par carte.
 pub fn list() -> windows::core::Result<Vec<Adapter>> {
     let mut found: Vec<Adapter> = Vec::new();
@@ -73,7 +80,7 @@ pub fn enumerate() -> windows::core::Result<Vec<Adapter>> {
                 luid_high: desc.AdapterLuid.HighPart,
                 luid_low: desc.AdapterLuid.LowPart,
                 vram: desc.DedicatedVideoMemory as u64,
-                software: desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
+                software: is_software(desc.Flags, desc.VendorId, desc.DeviceId),
                 driver,
             });
         }
@@ -97,13 +104,22 @@ pub fn locate(adapters: &[Adapter], luid: (i32, u32), vendor: u32, device: u32) 
     }
 }
 
-/// `None` : la première carte matérielle. Un nombre : son rang dans `list`. Un texte : une partie du nom.
+/// `None` : la carte matérielle qui a le plus de mémoire vidéo. Un nombre : son rang dans `list`.
+/// Un texte : une partie du nom.
 ///
 /// Un nombre trop long pour être un rang, sans carte à ce rang, est un texte comme un autre :
 /// `7900` désigne la carte dont le nom le contient.
 pub fn pick<'a>(adapters: &'a [Adapter], wanted: Option<&str>) -> Result<&'a Adapter, String> {
     match wanted {
-        None => adapters.iter().find(|a| !a.software).ok_or_else(|| "aucune carte graphique matérielle".to_string()),
+        // L'ordre de DXGI ne suffit pas : selon la machine et ses réglages, la puce intégrée au
+        // processeur y passe devant la carte dédiée. La mémoire vidéo les départage. À mémoire
+        // égale, la première de la liste : `max_by_key` garde la dernière, d'où le retournement.
+        None => {
+            let hardware = adapters.iter().filter(|a| !a.software);
+            hardware.rev().max_by_key(|a| a.vram).ok_or_else(|| {
+                "aucune carte graphique matérielle. Pour tester le rendu logiciel, désigne-le avec --adapter (voir « psobench list »)".to_string()
+            })
+        }
         Some(text) => {
             if let Ok(index) = text.parse::<usize>() {
                 if let Some(adapter) = adapters.get(index) {
@@ -140,10 +156,42 @@ mod tests {
     }
 
     #[test]
-    fn the_default_is_the_first_hardware_card() {
-        assert_eq!(pick(&cards(), None).unwrap().index, 1);
-        assert!(pick(&cards()[..1], None).is_err(), "une carte logicielle ne se choisit pas toute seule");
+    fn the_default_is_the_hardware_card_with_the_most_video_memory() {
+        // L'ordre de DXGI sur une machine à deux cartes : ici la puce intégrée vient d'abord.
+        let mut cards = vec![
+            adapter(0, "AMD Radeon(TM) Graphics", false),
+            adapter(1, "AMD Radeon RX 7900 XTX", false),
+            adapter(2, "Microsoft Basic Render Driver", true),
+        ];
+        (cards[0].vram, cards[1].vram) = (512 << 20, 24 << 30);
+        assert_eq!(pick(&cards, None).unwrap().index, 1);
+
+        // Une carte logicielle ne se choisit pas toute seule, quelle que soit la mémoire qu'elle annonce.
+        cards[2].vram = 64 << 30;
+        assert_eq!(pick(&cards, None).unwrap().index, 1);
+        // Sans carte matérielle, rien n'est pris d'office : il faut désigner le rendu logiciel.
+        assert!(pick(&cards[2..], None).unwrap_err().contains("--adapter"));
         assert!(pick(&[], None).is_err());
+        assert_eq!(pick(&cards[2..], Some("Basic Render")).unwrap().index, 2);
+
+        // À mémoire égale, la première de la liste.
+        cards[0].vram = 24 << 30;
+        assert_eq!(pick(&cards, None).unwrap().index, 0);
+        assert_eq!(pick(&self::cards(), None).unwrap().index, 1, "aucune mémoire annoncée : la première carte matérielle");
+    }
+
+    #[test]
+    fn the_software_renderer_is_known_by_its_flag_or_by_its_identity() {
+        let flag = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
+        assert!(is_software(flag, 0x1414, 0x008C));
+        // Sur une machine sans carte graphique, il arrive sans le drapeau.
+        assert!(is_software(0, 0x1414, 0x008C));
+        // Un autre rendu logiciel, signalé comme tel.
+        assert!(is_software(flag, 0x1234, 0x0001));
+        // Une vraie carte, et un autre périphérique de Microsoft.
+        assert!(!is_software(0, 0x1002, 0x744C));
+        assert!(!is_software(0, 0x1414, 0x0001));
+        assert!(!is_software(DXGI_ADAPTER_FLAG_REMOTE.0 as u32, 0x1002, 0x744C));
     }
 
     #[test]

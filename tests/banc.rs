@@ -208,6 +208,48 @@ fn a_pair_that_does_not_link_is_refused_with_the_reason() {
 }
 
 #[test]
+fn stages_that_use_the_same_registers_differently_still_make_a_pipeline() {
+    // Quatre textures en t0 pour le vertex shader, une autre en t2 pour le pixel shader : vues de
+    // tout le pipeline, ces plages se recouvrent. Chaque étape reçoit donc ses propres tables.
+    const SAMPLER: &str = "SamplerState Lisse : register(s0);\n";
+    let shaders = folder("registres-shaders");
+    let write = |name: &str, text: String| fs::write(shaders.join(name), text).unwrap();
+    write(
+        "relief.vs.hlsl",
+        format!(
+            "Texture2D<float4> Hauteurs[4] : register(t0);\n{SAMPLER}\
+             float4 main(float3 p : POSITION, uint couche : COUCHE) : SV_Position\n{{\n    return float4(p, 1) + Hauteurs[couche & 3].SampleLevel(Lisse, p.xy, 0);\n}}\n"
+        ),
+    );
+    write(
+        "relief.ps.hlsl",
+        format!("Texture2D<float4> Couleur : register(t2);\n{SAMPLER}float4 main(float4 p : SV_Position) : SV_Target0\n{{\n    return Couleur.Sample(Lisse, p.xy);\n}}\n"),
+    );
+    // La même chose entre un mesh shader et son pixel shader.
+    const FACE: &str = "cbuffer Vue : register(b0) { float4 Decalage[2]; };\n[outputtopology(\"triangle\")]\n[numthreads(3, 1, 1)]\n\
+        void main(uint fil : SV_GroupThreadID, out vertices float4 sommets[3] : SV_Position, out indices uint3 triangles[1])\n{\n\
+        \x20   SetMeshOutputCounts(3, 1);\n    sommets[fil] = float4(fil, 0, 0, 1) + Decalage[fil & 1];\n    triangles[0] = uint3(0, 1, 2);\n}\n";
+    write(
+        "dalle.mesh.hlsl",
+        format!(
+            "Texture2D<float4> Hauteurs[4] : register(t0);\n{SAMPLER}{}",
+            FACE.replace("+ Decalage[fil & 1]", "+ Decalage[fil & 1] + Hauteurs[fil].SampleLevel(Lisse, 0, 0)")
+        ),
+    );
+    write(
+        "dalle.ps.hlsl",
+        format!("Texture2D<float4> Couleur : register(t2);\n{SAMPLER}float4 main(float4 p : SV_Position) : SV_Target0\n{{\n    return Couleur.Sample(Lisse, p.xy);\n}}\n"),
+    );
+
+    let out = folder("registres");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.row("relief").contains("réussi"), "{}", run.text);
+    assert!(created_or_unsupported(run.row("dalle")), "{}", run.text);
+    assert!(!run.text.contains("ignoré"), "{}", run.text);
+}
+
+#[test]
 fn reduction_keeps_only_what_the_fault_needs() {
     let out = folder("reduction");
     let original = fs::read_to_string("shaders/vagues.cs.hlsl").unwrap();

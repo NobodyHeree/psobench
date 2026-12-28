@@ -527,6 +527,9 @@ pub fn command(options: &Options) -> Result<ExitCode, String> {
     println!("Source      : {} ({} fichier(s) .hlsl)", options.path.display(), files.len());
     println!("Destination : {}", options.destination.as_deref().unwrap_or(&destination).display());
     println!("dxc         : {} ({}), Shader Model {}", dxc.version, short_path(&dxc.path), options.sm.replace('_', "."));
+    if let Some(notice) = dxc.notice() {
+        println!("Note        : {notice}");
+    }
     println!();
 
     let relative: Vec<String> = files.iter().map(slashed).collect();

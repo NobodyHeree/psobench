@@ -26,6 +26,11 @@ impl Output {
 fn psobench(args: &[&str], simulate: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_psobench"));
     command.args(args).env_remove("PSOBENCH_SIMULATE");
+    // Le programme cherche dxc autour de lui. Compilé hors du dépôt (CARGO_TARGET_DIR), il n'y
+    // trouverait pas `tools\dxc` : le dépôt lui est alors désigné.
+    if std::env::var_os("PSOBENCH_DXC").is_none() {
+        command.env("PSOBENCH_DXC", env!("CARGO_MANIFEST_DIR"));
+    }
     if let Some(simulate) = simulate {
         command.env("PSOBENCH_SIMULATE", simulate);
     }
@@ -133,6 +138,46 @@ fn a_lost_device_is_reported_with_the_reason_direct3d_gives() {
     assert!(result("sain")["removed_reason"].is_null());
 }
 
+/// Le dossier du vrai compilateur : celui qu'on a désigné au banc, sinon celui du dépôt.
+fn compiler_folder() -> PathBuf {
+    let root = std::env::var_os("PSOBENCH_DXC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let places = [root.clone(), root.join("tools").join("dxc").join("bin").join("x64")];
+    places.into_iter().find(|dir| dir.join("dxcompiler.dll").is_file()).expect("dxcompiler.dll, pour les tests")
+}
+
+#[test]
+fn a_compiler_found_in_the_current_folder_is_not_loaded() {
+    // Le programme installé quelque part, le compilateur de Microsoft à côté de lui.
+    let installed = folder("dll-programme");
+    let program = installed.join("psobench.exe");
+    fs::copy(env!("CARGO_BIN_EXE_psobench"), &program).unwrap();
+    for dll in ["dxcompiler.dll", "dxil.dll"] {
+        if compiler_folder().join(dll).is_file() {
+            fs::copy(compiler_folder().join(dll), installed.join(dll)).unwrap();
+        }
+    }
+    // Un dépôt de shaders venu d'ailleurs, avec un fichier qui porte le nom du compilateur.
+    let shaders = folder("dll-du-depot");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    fs::write(shaders.join("dxcompiler.dll"), "ceci n'est pas le compilateur de Microsoft").unwrap();
+    let out = folder("dll-du-depot-sortie");
+
+    // Lancé depuis ce dépôt, sans rien lui désigner.
+    let mut command = Command::new(&program);
+    command.current_dir(&shaders).args(["run", ".", "--adapter", SOFTWARE, "--out", text(&out)]);
+    command.env_remove("PSOBENCH_SIMULATE").env_remove("PSOBENCH_DXC");
+    let output = command.output().expect("lancement de psobench");
+    let shown = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+    // C'est le compilateur posé à côté du programme qui a servi : le pipeline est créé.
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("Bilan : 1 réussi(s)"), "{shown}");
+    let line = shown.lines().find(|line| line.starts_with("dxc ")).unwrap_or_default();
+    assert!(line.contains("dll-programme") && !line.contains("dll-du-depot"), "{shown}");
+    // Et celui du dossier courant est signalé, pour qui comptait dessus.
+    assert!(shown.contains("Note    : le dxcompiler.dll du dossier courant n'a pas été chargé"), "{shown}");
+}
+
 #[test]
 fn a_shader_that_does_not_compile_is_skipped_and_the_rest_still_runs() {
     let shaders = folder("faute-shaders");
@@ -160,6 +205,48 @@ fn a_pair_that_does_not_link_is_refused_with_the_reason() {
     assert_eq!(run.code, 0, "{}", run.text);
     let row = run.row("paire");
     assert!(row.contains("refusé") && row.contains("ne couvrent pas"), "{row}");
+}
+
+#[test]
+fn stages_that_use_the_same_registers_differently_still_make_a_pipeline() {
+    // Quatre textures en t0 pour le vertex shader, une autre en t2 pour le pixel shader : vues de
+    // tout le pipeline, ces plages se recouvrent. Chaque étape reçoit donc ses propres tables.
+    const SAMPLER: &str = "SamplerState Lisse : register(s0);\n";
+    let shaders = folder("registres-shaders");
+    let write = |name: &str, text: String| fs::write(shaders.join(name), text).unwrap();
+    write(
+        "relief.vs.hlsl",
+        format!(
+            "Texture2D<float4> Hauteurs[4] : register(t0);\n{SAMPLER}\
+             float4 main(float3 p : POSITION, uint couche : COUCHE) : SV_Position\n{{\n    return float4(p, 1) + Hauteurs[couche & 3].SampleLevel(Lisse, p.xy, 0);\n}}\n"
+        ),
+    );
+    write(
+        "relief.ps.hlsl",
+        format!("Texture2D<float4> Couleur : register(t2);\n{SAMPLER}float4 main(float4 p : SV_Position) : SV_Target0\n{{\n    return Couleur.Sample(Lisse, p.xy);\n}}\n"),
+    );
+    // La même chose entre un mesh shader et son pixel shader.
+    const FACE: &str = "cbuffer Vue : register(b0) { float4 Decalage[2]; };\n[outputtopology(\"triangle\")]\n[numthreads(3, 1, 1)]\n\
+        void main(uint fil : SV_GroupThreadID, out vertices float4 sommets[3] : SV_Position, out indices uint3 triangles[1])\n{\n\
+        \x20   SetMeshOutputCounts(3, 1);\n    sommets[fil] = float4(fil, 0, 0, 1) + Decalage[fil & 1];\n    triangles[0] = uint3(0, 1, 2);\n}\n";
+    write(
+        "dalle.mesh.hlsl",
+        format!(
+            "Texture2D<float4> Hauteurs[4] : register(t0);\n{SAMPLER}{}",
+            FACE.replace("+ Decalage[fil & 1]", "+ Decalage[fil & 1] + Hauteurs[fil].SampleLevel(Lisse, 0, 0)")
+        ),
+    );
+    write(
+        "dalle.ps.hlsl",
+        format!("Texture2D<float4> Couleur : register(t2);\n{SAMPLER}float4 main(float4 p : SV_Position) : SV_Target0\n{{\n    return Couleur.Sample(Lisse, p.xy);\n}}\n"),
+    );
+
+    let out = folder("registres");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert!(run.row("relief").contains("réussi"), "{}", run.text);
+    assert!(created_or_unsupported(run.row("dalle")), "{}", run.text);
+    assert!(!run.text.contains("ignoré"), "{}", run.text);
 }
 
 #[test]

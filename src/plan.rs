@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dxc::{Binding, Dxc, Param, Shader};
 use crate::job::{Element, Job, Kind};
-use crate::rootsig;
+use crate::rootsig::{self, Visibility};
 
 // Valeurs de D3D_NAME utiles ici.
 const NAME_UNDEFINED: i32 = 0;
@@ -494,21 +494,22 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         validate: ctx.validate,
         disable_cache: ctx.disable_cache,
     };
-    let mut bindings: Vec<Binding> = Vec::new();
+    // Les ressources de chaque étape, avec l'étape qui les voit.
+    let mut stages: Vec<(Visibility, Vec<Binding>)> = Vec::new();
     let mut requires = 0u64;
     let mut note = None;
 
     if let Some(source) = &pipeline.cs {
         let cs = compile(source)?;
         job.cs = Some(save("cs.dxil", &cs.dxil)?);
-        bindings.extend(cs.bindings);
+        stages.push((Visibility::All, cs.bindings));
         requires |= cs.requires;
     } else if let Some(source) = &pipeline.ms {
         let ms = compile(source)?;
         let sm = source.sm.as_deref().unwrap_or(ctx.sm);
         if let Some(amp) = pipeline.amp.as_ref().map(compile).transpose()? {
             job.amp = Some(save("as.dxil", &amp.dxil)?);
-            bindings.extend(amp.bindings);
+            stages.push((Visibility::Amplification, amp.bindings));
             requires |= amp.requires;
         }
         let ps = match &pipeline.ps {
@@ -547,12 +548,12 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
             }
         };
         job.ms = Some(save("ms.dxil", &ms.dxil)?);
-        bindings.extend(ms.bindings);
+        stages.push((Visibility::Mesh, ms.bindings));
         requires |= ms.requires;
         if let Some(ps) = ps {
             job.rt_formats = target_formats(&ps.outputs);
             job.ps = Some(save("ps.dxil", &ps.dxil)?);
-            bindings.extend(ps.bindings);
+            stages.push((Visibility::Pixel, ps.bindings));
             requires |= ps.requires;
         }
     } else {
@@ -597,18 +598,18 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
 
         job.input_layout = input_layout(&vs.inputs);
         job.vs = Some(save("vs.dxil", &vs.dxil)?);
-        bindings.extend(vs.bindings);
+        stages.push((Visibility::Vertex, vs.bindings));
         requires |= vs.requires;
 
         if let Some(ps) = ps {
             job.rt_formats = target_formats(&ps.outputs);
             job.ps = Some(save("ps.dxil", &ps.dxil)?);
-            bindings.extend(ps.bindings);
+            stages.push((Visibility::Pixel, ps.bindings));
             requires |= ps.requires;
         }
     }
 
-    let root = rootsig::build(&bindings, job.kind == Kind::Graphics, requires)?;
+    let root = rootsig::build(&stages, job.kind == Kind::Graphics, requires)?;
     job.root_signature = save("racine.bin", &root)?;
     let json = serde_json::to_vec_pretty(&job).map_err(|e| e.to_string())?;
     let job_path = save("job.json", &json)?;

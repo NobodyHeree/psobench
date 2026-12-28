@@ -62,36 +62,43 @@ pub struct Dxc {
     utils: IDxcUtils,
     pub path: PathBuf,
     pub version: String,
+    /// Un dxcompiler.dll du dossier courant, quand ce n'est pas celui qui a été chargé.
+    pub passed_over: Option<PathBuf>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Les endroits où chercher dxcompiler.dll, du plus précis au plus général.
-fn candidates(hint: Option<&Path>) -> Vec<PathBuf> {
-    const NAME: &str = "dxcompiler.dll";
-    let mut list = Vec::new();
-    let mut from = |dir: PathBuf| {
-        list.push(dir.join(NAME));
-        list.push(dir.join("tools").join("dxc").join("bin").join("x64").join(NAME));
-    };
+const NAME: &str = "dxcompiler.dll";
+
+/// Dans un dossier, les deux places où dxcompiler.dll peut se trouver : à sa racine, ou là où
+/// l'archive officielle le pose une fois extraite dans `tools\dxc`.
+fn beside(dir: &Path) -> [PathBuf; 2] {
+    [dir.join(NAME), dir.join("tools").join("dxc").join("bin").join("x64").join(NAME)]
+}
+
+/// Les endroits où chercher dxcompiler.dll, du plus précis au plus général : celui qu'on a
+/// désigné (`--dxc`, seul essayé, ou la variable `PSOBENCH_DXC`), les abords du programme, puis
+/// le SDK Windows.
+///
+/// Le dossier courant n'en fait pas partie. C'est souvent un dépôt de shaders venu d'ailleurs :
+/// une DLL de ce nom qui s'y trouverait serait chargée, donc exécutée, sans qu'on l'ait demandé.
+fn candidates(hint: Option<&Path>, named: Option<&Path>, exe: Option<&Path>) -> Vec<PathBuf> {
     if let Some(hint) = hint {
         if hint.is_file() {
             return vec![hint.to_path_buf()];
         }
         return vec![hint.join(NAME), hint.join("bin").join("x64").join(NAME)];
     }
-    if let Some(dir) = std::env::var_os("PSOBENCH_DXC") {
-        from(PathBuf::from(dir));
+    let mut list = Vec::new();
+    if let Some(dir) = named {
+        list.extend(beside(dir));
     }
-    if let Ok(dir) = std::env::current_dir() {
-        from(dir);
-    }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = exe {
         // À côté du programme, puis en remontant (target/release -> racine du projet).
         for dir in exe.ancestors().skip(1).take(3) {
-            from(dir.to_path_buf());
+            list.extend(beside(dir));
         }
     }
     // Le SDK Windows en livre un : le plus récent d'abord.
@@ -106,18 +113,35 @@ fn candidates(hint: Option<&Path>) -> Vec<PathBuf> {
     list
 }
 
+/// Ce qu'on dit quand aucun des emplacements n'a de dxcompiler.dll. `here` : celui du dossier
+/// courant, s'il y en a un. Il n'a pas été pris d'office, mais autant dire qu'il est là.
+fn not_found(tried: &[PathBuf], here: Option<&Path>) -> String {
+    let shown: Vec<String> = tried.iter().take(6).map(|p| format!("  {}", p.display())).collect();
+    let mut message = format!(
+        "dxcompiler.dll introuvable. Emplacements essayés :\n{}\nIndique son dossier avec --dxc, ou extrais la version officielle \
+         (github.com/microsoft/DirectXShaderCompiler, onglet Releases) dans tools\\dxc, à côté du programme.",
+        shown.join("\n")
+    );
+    if let Some(here) = here {
+        message += &format!(
+            "\nIl y en a un dans le dossier courant, que psobench ne charge pas sans qu'on le lui demande. S'il vient bien de Microsoft : --dxc \"{}\"",
+            here.display()
+        );
+    }
+    message
+}
+
 impl Dxc {
     pub fn load(hint: Option<&Path>) -> Result<Dxc, String> {
-        let tried = candidates(hint);
+        let named = std::env::var_os("PSOBENCH_DXC").map(PathBuf::from);
+        let tried = candidates(hint, named.as_deref(), std::env::current_exe().ok().as_deref());
+        let here = std::env::current_dir().ok().and_then(|dir| beside(&dir).into_iter().find(|p| p.is_file()));
         let Some(path) = tried.iter().find(|p| p.is_file()) else {
-            let shown: Vec<String> = tried.iter().take(6).map(|p| format!("  {}", p.display())).collect();
-            return Err(format!(
-                "dxcompiler.dll introuvable. Emplacements essayés :\n{}\nIndique son dossier avec --dxc, ou extrais la version officielle \
-                 (github.com/microsoft/DirectXShaderCompiler, onglet Releases) dans tools\\dxc.",
-                shown.join("\n")
-            ));
+            return Err(not_found(&tried, here.as_deref()));
         };
         let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+        let same = |other: &PathBuf| std::fs::canonicalize(other).ok() == std::fs::canonicalize(&path).ok();
+        let passed_over = here.filter(|here| !same(here));
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
         // SAFETY: `name` est une chaîne large terminée par zéro ; `DxcCreateInstance` a la signature
         // déclarée par dxcapi.h, et chaque pointeur rendu est une interface dont nous prenons la référence.
@@ -143,8 +167,14 @@ impl Dxc {
                     info.GetVersion(&mut major, &mut minor).ok().map(|_| format!("{major}.{minor}"))
                 })
                 .unwrap_or_else(|| "?".to_string());
-            Ok(Dxc { compiler, utils, path, version })
+            Ok(Dxc { compiler, utils, path, version, passed_over })
         }
+    }
+
+    /// De quoi prévenir qu'un dxcompiler.dll du dossier courant n'a pas servi.
+    pub fn notice(&self) -> Option<String> {
+        let path = self.passed_over.as_ref()?;
+        Some(format!("le dxcompiler.dll du dossier courant n'a pas été chargé ({}). Pour s'en servir : --dxc", path.display()))
     }
 
     /// Compile une source. `Err` : les messages du compilateur.
@@ -288,4 +318,60 @@ unsafe fn blob_bytes(blob: &IDxcBlob) -> &[u8] {
         return &[];
     }
     std::slice::from_raw_parts(pointer.cast(), size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(paths: &[PathBuf]) -> Vec<String> {
+        paths.iter().map(|p| p.display().to_string()).collect()
+    }
+
+    #[test]
+    fn the_compiler_is_searched_where_it_was_named_then_around_the_program() {
+        let list = shown(&candidates(None, Some(Path::new(r"D:\dxc")), Some(Path::new(r"C:\code\psobench\target\release\psobench.exe"))));
+        assert_eq!(
+            list[..8],
+            [
+                r"D:\dxc\dxcompiler.dll",
+                r"D:\dxc\tools\dxc\bin\x64\dxcompiler.dll",
+                r"C:\code\psobench\target\release\dxcompiler.dll",
+                r"C:\code\psobench\target\release\tools\dxc\bin\x64\dxcompiler.dll",
+                r"C:\code\psobench\target\dxcompiler.dll",
+                r"C:\code\psobench\target\tools\dxc\bin\x64\dxcompiler.dll",
+                r"C:\code\psobench\dxcompiler.dll",
+                r"C:\code\psobench\tools\dxc\bin\x64\dxcompiler.dll",
+            ]
+        );
+        // Après eux, il ne reste que le SDK Windows.
+        assert!(list[8..].iter().all(|path| path.contains("Windows Kits")), "{list:?}");
+    }
+
+    #[test]
+    fn the_current_folder_is_never_searched() {
+        // Un dépôt de shaders venu d'ailleurs peut contenir une DLL de ce nom.
+        let here = std::env::current_dir().unwrap();
+        let list = candidates(None, None, Some(Path::new(r"C:\outils\psobench.exe")));
+        assert!(!list.is_empty());
+        assert!(list.iter().all(|path| !path.starts_with(&here)), "{list:?}");
+        assert!(candidates(None, None, None).iter().all(|path| path.starts_with(r"C:\Program Files (x86)\Windows Kits")));
+    }
+
+    #[test]
+    fn a_named_place_is_the_only_one_tried() {
+        let list = shown(&candidates(Some(Path::new(r"E:\ailleurs")), Some(Path::new(r"D:\dxc")), Some(Path::new(r"C:\outils\psobench.exe"))));
+        assert_eq!(list, [r"E:\ailleurs\dxcompiler.dll", r"E:\ailleurs\bin\x64\dxcompiler.dll"]);
+    }
+
+    #[test]
+    fn a_compiler_left_in_the_current_folder_is_pointed_out_not_loaded() {
+        let tried = [PathBuf::from(r"C:\outils\dxcompiler.dll")];
+        let plain = not_found(&tried, None);
+        assert!(plain.contains(r"C:\outils\dxcompiler.dll") && plain.contains("--dxc") && !plain.contains("dossier courant"), "{plain}");
+
+        let pointed = not_found(&tried, Some(Path::new(r"C:\depot\dxcompiler.dll")));
+        assert!(pointed.ends_with("--dxc \"C:\\depot\\dxcompiler.dll\""), "{pointed}");
+        assert!(pointed.contains("ne charge pas sans qu'on le lui demande"), "{pointed}");
+    }
 }

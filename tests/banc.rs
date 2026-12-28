@@ -26,6 +26,11 @@ impl Output {
 fn psobench(args: &[&str], simulate: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_psobench"));
     command.args(args).env_remove("PSOBENCH_SIMULATE");
+    // Le programme cherche dxc autour de lui. Compilé hors du dépôt (CARGO_TARGET_DIR), il n'y
+    // trouverait pas `tools\dxc` : le dépôt lui est alors désigné.
+    if std::env::var_os("PSOBENCH_DXC").is_none() {
+        command.env("PSOBENCH_DXC", env!("CARGO_MANIFEST_DIR"));
+    }
     if let Some(simulate) = simulate {
         command.env("PSOBENCH_SIMULATE", simulate);
     }
@@ -131,6 +136,46 @@ fn a_lost_device_is_reported_with_the_reason_direct3d_gives() {
     assert!(reason["code"].as_str().is_some_and(|code| known.contains(&code)), "{lost}");
     assert!(reason["name"].as_str().is_some_and(|name| name.starts_with("DXGI_ERROR_")), "{lost}");
     assert!(result("sain")["removed_reason"].is_null());
+}
+
+/// Le dossier du vrai compilateur : celui qu'on a désigné au banc, sinon celui du dépôt.
+fn compiler_folder() -> PathBuf {
+    let root = std::env::var_os("PSOBENCH_DXC").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let places = [root.clone(), root.join("tools").join("dxc").join("bin").join("x64")];
+    places.into_iter().find(|dir| dir.join("dxcompiler.dll").is_file()).expect("dxcompiler.dll, pour les tests")
+}
+
+#[test]
+fn a_compiler_found_in_the_current_folder_is_not_loaded() {
+    // Le programme installé quelque part, le compilateur de Microsoft à côté de lui.
+    let installed = folder("dll-programme");
+    let program = installed.join("psobench.exe");
+    fs::copy(env!("CARGO_BIN_EXE_psobench"), &program).unwrap();
+    for dll in ["dxcompiler.dll", "dxil.dll"] {
+        if compiler_folder().join(dll).is_file() {
+            fs::copy(compiler_folder().join(dll), installed.join(dll)).unwrap();
+        }
+    }
+    // Un dépôt de shaders venu d'ailleurs, avec un fichier qui porte le nom du compilateur.
+    let shaders = folder("dll-du-depot");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    fs::write(shaders.join("dxcompiler.dll"), "ceci n'est pas le compilateur de Microsoft").unwrap();
+    let out = folder("dll-du-depot-sortie");
+
+    // Lancé depuis ce dépôt, sans rien lui désigner.
+    let mut command = Command::new(&program);
+    command.current_dir(&shaders).args(["run", ".", "--adapter", SOFTWARE, "--out", text(&out)]);
+    command.env_remove("PSOBENCH_SIMULATE").env_remove("PSOBENCH_DXC");
+    let output = command.output().expect("lancement de psobench");
+    let shown = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+    // C'est le compilateur posé à côté du programme qui a servi : le pipeline est créé.
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    assert!(shown.contains("Bilan : 1 réussi(s)"), "{shown}");
+    let line = shown.lines().find(|line| line.starts_with("dxc ")).unwrap_or_default();
+    assert!(line.contains("dll-programme") && !line.contains("dll-du-depot"), "{shown}");
+    // Et celui du dossier courant est signalé, pour qui comptait dessus.
+    assert!(shown.contains("Note    : le dxcompiler.dll du dossier courant n'a pas été chargé"), "{shown}");
 }
 
 #[test]

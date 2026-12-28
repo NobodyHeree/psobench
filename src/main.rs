@@ -166,6 +166,9 @@ impl Session {
         let driver = self.adapter.driver.as_deref().unwrap_or("inconnu");
         println!("Carte   : {} [{:04X}:{:04X}], pilote {driver}", self.adapter.name, self.adapter.vendor, self.adapter.device);
         println!("dxc     : {} ({})", self.dxc.version, short_path(&self.dxc.path));
+        if let Some(notice) = self.dxc.notice() {
+            println!("Note    : {notice}");
+        }
     }
 }
 

@@ -44,8 +44,8 @@ Utilisation :
       autonome par shader, nommé comme « run » l'attend.
 
 Options :
-  --adapter <n|texte>   Carte à tester : numéro de « list » ou partie du nom
-                        (par défaut : la plus puissante)
+  --adapter <n|texte>   Carte à tester : numéro de « list » ou partie du nom,
+                        « 7900 » compris (par défaut : la plus puissante)
   --timeout <secondes>  Délai avant de déclarer un pipeline bloqué (par défaut : 60)
   --sm <6_x>            Shader Model par défaut (par défaut : 6_6)
   --dxc <chemin>        Dossier ou fichier de dxcompiler.dll

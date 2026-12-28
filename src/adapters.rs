@@ -76,12 +76,21 @@ pub fn list() -> windows::core::Result<Vec<Adapter>> {
 }
 
 /// `None` : la première carte matérielle. Un nombre : son rang dans `list`. Un texte : une partie du nom.
+///
+/// Un nombre trop long pour être un rang, sans carte à ce rang, est un texte comme un autre :
+/// `7900` désigne la carte dont le nom le contient.
 pub fn pick<'a>(adapters: &'a [Adapter], wanted: Option<&str>) -> Result<&'a Adapter, String> {
     match wanted {
         None => adapters.iter().find(|a| !a.software).ok_or_else(|| "aucune carte graphique matérielle".to_string()),
         Some(text) => {
             if let Ok(index) = text.parse::<usize>() {
-                return adapters.get(index).ok_or_else(|| format!("pas de carte numéro {index} (voir « psobench list »)"));
+                if let Some(adapter) = adapters.get(index) {
+                    return Ok(adapter);
+                }
+                // Un ou deux chiffres : un rang mal choisi, à signaler plutôt qu'à deviner.
+                if text.len() < 3 {
+                    return Err(format!("pas de carte numéro {index} (voir « psobench list »)"));
+                }
             }
             let needle = text.to_lowercase();
             adapters
@@ -122,6 +131,16 @@ mod tests {
         assert_eq!(pick(&cards(), Some("Basic Render")).unwrap().index, 0);
         assert!(pick(&cards(), Some("7")).unwrap_err().contains("numéro 7"));
         assert!(pick(&cards(), Some("GeForce")).unwrap_err().contains("GeForce"));
+    }
+
+    #[test]
+    fn a_model_number_is_part_of_the_name_not_a_rank() {
+        assert_eq!(pick(&cards(), Some("7900")).unwrap().index, 1);
+        // Aucune carte de ce modèle : c'est le nom qui manque, pas un rang.
+        assert!(pick(&cards(), Some("4090")).unwrap_err().contains("dont le nom contient « 4090 »"));
+        // Un rang reste un rang, même quand un nom contient ce chiffre.
+        assert_eq!(pick(&cards(), Some("2")).unwrap().index, 2);
+        assert!(pick(&cards(), Some("79")).unwrap_err().contains("numéro 79"));
     }
 
     #[test]

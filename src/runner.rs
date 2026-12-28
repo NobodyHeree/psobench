@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::child::CRASH_TAG;
+use crate::child::{CRASH_TAG, PANIC_CODE, STACK_TAG};
 use crate::job::{ChildStatus, Kind, Outcome};
 use crate::plan::Prepared;
 use crate::report::{exception_name, first_line, hresult_text, RemovedReason, Row, Status};
@@ -34,9 +34,11 @@ pub enum Waited {
 }
 
 /// Un pilote qui plante sur commande, ça ne se trouve pas. Pour vérifier le banc lui-même, la
-/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash`, `hang`, `lost`, ou bien
-/// `crash-if:TEXTE`, `hang-if:TEXTE` et `lost-if:TEXTE` pour les seuls pipelines dont la source
-/// contient TEXTE.
+/// variable `PSOBENCH_SIMULATE` fait jouer ce rôle à l'enfant : `crash` (violation d'accès),
+/// `throw` (exception C++ que personne ne rattrape), `jump` (appel par un pointeur qui ne mène
+/// nulle part), `overflow` (débordement de pile), `hang` ou `lost`. Suivi de `-if:TEXTE`, comme
+/// dans `crash-if:TEXTE`, le mot ne vaut que pour les pipelines dont la source contient TEXTE.
+/// `panic` imite une erreur de psobench lui-même.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Simulation {
     fault: &'static str,
@@ -57,6 +59,10 @@ impl Simulation {
         };
         let fault = match (word, marker.is_some()) {
             ("crash", false) | ("crash-if", true) => "crash",
+            ("throw", false) | ("throw-if", true) => "throw",
+            ("jump", false) | ("jump-if", true) => "jump",
+            ("panic", false) | ("panic-if", true) => "panic",
+            ("overflow", false) | ("overflow-if", true) => "overflow",
             ("hang", false) | ("hang-if", true) => "hang",
             ("lost", false) | ("lost-if", true) => "lost",
             _ => return None,
@@ -82,7 +88,7 @@ pub fn execute(exe: &Path, prepared: &Prepared, timeout: Duration, simulation: O
 fn wait(exe: &Path, job_path: &Path, timeout: Duration, fault: Option<&str>) -> Waited {
     let mut command = Command::new(exe);
     command.arg("--child").arg(job_path).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    // L'enfant ne lit que `crash`, `hang` ou `lost` : c'est le parent qui décide pour qui.
+    // L'enfant ne lit que le nom de la faute : c'est le parent qui décide pour qui.
     command.env_remove(Simulation::VARIABLE);
     if let Some(fault) = fault {
         command.env(Simulation::VARIABLE, fault);
@@ -137,6 +143,7 @@ pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
         ms,
         detail,
         removed_reason: None,
+        stack: None,
         message,
         job: Some(prepared.job_path.display().to_string()),
     };
@@ -190,8 +197,8 @@ pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
         return Run { row, validated };
     }
 
-    // Code 101 : c'est psobench lui-même qui a paniqué, pas le pilote.
-    if code == 101 {
+    // C'est psobench lui-même qui s'est arrêté sur une erreur, pas le pilote.
+    if code == PANIC_CODE {
         return setup(format!("erreur interne de psobench : {}", first_line(&stderr)), Some(stderr));
     }
 
@@ -200,14 +207,46 @@ pub fn classify(prepared: &Prepared, timeout: Duration, waited: Waited) -> Run {
     if let Some(name) = exception_name(code) {
         detail += &format!(" ({name})");
     }
+    // La pile d'appels, quand l'enfant a pu la remonter.
+    let frames: Vec<String> = stderr
+        .lines()
+        .find_map(|line| line.strip_prefix(STACK_TAG))
+        .map(|rest| rest.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default();
     if let Some(line) = stderr.lines().find(|line| line.starts_with(CRASH_TAG)) {
         let field = |key: &str| line.split_whitespace().find_map(|token| token.strip_prefix(key));
         if let (Some(module), Some(offset)) = (field("module="), field("offset=")) {
-            detail += &format!(" dans {module}+{offset}");
-            signature += &format!(":{module}");
+            // L'exception a eu lieu dans `module`. Si c'est Windows ou la bibliothèque C, c'est
+            // pour le compte d'un appelant, et c'est lui que le résultat met en cause.
+            match blamed(&frames).filter(|(caller, _)| !caller.eq_ignore_ascii_case(module)) {
+                Some((caller, at)) if relays(module) || module == "?" => {
+                    detail += &format!(" dans {caller}+{at}, via {module}+{offset}");
+                    signature += &format!(":{caller}");
+                }
+                _ => {
+                    detail += &format!(" dans {module}+{offset}");
+                    signature += &format!(":{module}");
+                }
+            }
         }
     }
-    Run { row: row(Status::Crashed, signature, None, detail, None), validated: None }
+    let stack = Some(frames).filter(|frames| !frames.is_empty());
+    Run { row: Row { stack, ..row(Status::Crashed, signature, None, detail, None) }, validated: None }
+}
+
+/// Windows et la bibliothèque C : les modules par lesquels un autre signale sa propre faute.
+/// `throw` passe par KERNELBASE.dll, un tas corrompu se remarque dans ntdll.dll, `abort` et
+/// `memcpy` sont dans la bibliothèque C.
+fn relays(module: &str) -> bool {
+    let name = module.to_ascii_lowercase();
+    ["ntdll.dll", "kernelbase.dll", "kernel32.dll"].contains(&name.as_str())
+        || ["ucrtbase", "vcruntime", "msvcp", "msvcr"].iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Dans une pile d'appels, le premier module qui n'est ni Windows ni la bibliothèque C, avec
+/// son décalage : celui pour le compte de qui l'exception a été levée.
+fn blamed(frames: &[String]) -> Option<(&str, &str)> {
+    frames.iter().filter_map(|frame| frame.rsplit_once('+')).find(|(module, _)| *module != "?" && !relays(module))
 }
 
 #[cfg(test)]
@@ -247,6 +286,11 @@ mod tests {
         assert_eq!(Simulation::parse("hang").unwrap().fault_for(""), Some("hang"));
         assert_eq!(Simulation::parse("lost").unwrap().fault_for(""), Some("lost"));
         assert_eq!(Simulation::parse("lost-if:Texture").unwrap().fault_for("Texture2D t;"), Some("lost"));
+        assert_eq!(Simulation::parse("throw").unwrap().fault_for(""), Some("throw"));
+        assert_eq!(Simulation::parse("throw-if:Texture").unwrap().fault_for("Buffer b;"), None);
+        assert_eq!(Simulation::parse("panic-if:Texture").unwrap().fault_for("Texture2D t;"), Some("panic"));
+        assert_eq!(Simulation::parse("overflow").unwrap().fault_for(""), Some("overflow"));
+        assert_eq!(Simulation::parse("jump").unwrap().fault_for(""), Some("jump"));
 
         let marked = Simulation::parse("hang-if:WavePrefixSum").unwrap();
         assert_eq!(marked.fault_for("x = WavePrefixSum(v);"), Some("hang"));
@@ -258,7 +302,7 @@ mod tests {
 
     #[test]
     fn an_unknown_simulation_is_ignored() {
-        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte", "lost-if", "lost:texte"] {
+        for text in ["", "explose", "crash-if", "crash:texte", "hang:texte", "lost-if", "lost:texte", "throw-if", "throw:texte", "panic:texte"] {
             assert_eq!(Simulation::parse(text), None, "{text}");
         }
     }
@@ -349,6 +393,86 @@ mod tests {
         assert_eq!(run.row.signature, "crashed:C0000005:amdxc64.dll");
         assert_eq!(run.row.detail, "0xC0000005 (violation d'accès) dans amdxc64.dll+0x1A2B3C");
         assert_eq!(run.row.ms, None);
+    }
+
+    /// Ce qu'un enfant écrit en plantant : l'endroit de l'exception, puis la pile d'appels.
+    fn crashed(code: u32, place: &str, stack: &str) -> Run {
+        let (module, offset) = place.rsplit_once('+').unwrap();
+        let mut stderr = format!("PSOBENCH-CRASH code=0x{code:08X} module={module} offset={offset}\n");
+        if !stack.is_empty() {
+            stderr += &format!("PSOBENCH-STACK {stack}\n");
+        }
+        classified(None, exited(code, "", &stderr))
+    }
+
+    #[test]
+    fn an_exception_raised_through_windows_is_blamed_on_its_caller() {
+        // `throw` dans le pilote : Windows lève l'exception depuis KERNELBASE.dll, pour son compte.
+        let stack = "KERNELBASE.dll+0xC56CA VCRUNTIME140.dll+0x6BA8 amdxc64.dll+0x51234 amdxc64.dll+0x4F00 D3D12Core.dll+0x9ABC psobench.exe+0x1234 \
+                     KERNEL32.DLL+0x2DDA7 ntdll.dll+0xC9C6C";
+        let run = crashed(0xE06D_7363, "KERNELBASE.dll+0xC56CA", stack);
+        assert_eq!(run.row.status, Status::Crashed);
+        assert_eq!(run.row.signature, "crashed:E06D7363:amdxc64.dll");
+        assert_eq!(run.row.detail, "0xE06D7363 (exception C++ non rattrapée) dans amdxc64.dll+0x51234, via KERNELBASE.dll+0xC56CA");
+        // La pile entière reste dans le rapport, dans l'ordre.
+        let frames = run.row.stack.unwrap();
+        assert_eq!((frames.len(), frames[0].as_str(), frames[7].as_str()), (8, "KERNELBASE.dll+0xC56CA", "ntdll.dll+0xC9C6C"));
+
+        // Un tas corrompu se remarque dans ntdll.dll, à la libération suivante.
+        let run = crashed(
+            0xC000_0374,
+            "ntdll.dll+0x1039C9",
+            "ntdll.dll+0x1039C9 ntdll.dll+0x10C0CA ucrtbase.dll+0xF05B amdxc64.dll+0x2A10 D3D12Core.dll+0x77",
+        );
+        assert_eq!(run.row.signature, "crashed:C0000374:amdxc64.dll");
+        assert_eq!(run.row.detail, "0xC0000374 (tas corrompu) dans amdxc64.dll+0x2A10, via ntdll.dll+0x1039C9");
+
+        // Un appel par un pointeur nul : l'exception n'est dans aucun module, l'appelant si.
+        let run = crashed(0xC000_0005, "?+0x0", "?+0x0 amdxc64.dll+0x777 D3D12Core.dll+0x77");
+        assert_eq!(run.row.signature, "crashed:C0000005:amdxc64.dll");
+        assert_eq!(run.row.detail, "0xC0000005 (violation d'accès) dans amdxc64.dll+0x777, via ?+0x0");
+    }
+
+    #[test]
+    fn a_fault_in_a_module_of_its_own_stays_there() {
+        // Le pilote lui-même : rien à chercher plus haut.
+        let run = crashed(0xC000_0005, "amdxc64.dll+0x1A2B3C", "amdxc64.dll+0x1A2B3C amdxc64.dll+0x99 D3D12Core.dll+0x77 psobench.exe+0x1234");
+        assert_eq!(run.row.signature, "crashed:C0000005:amdxc64.dll");
+        assert_eq!(run.row.detail, "0xC0000005 (violation d'accès) dans amdxc64.dll+0x1A2B3C");
+        assert_eq!(run.row.stack.map(|frames| frames.len()), Some(4));
+
+        // Direct3D non plus n'est pas un simple relais : c'est lui que le résultat nomme.
+        let run = crashed(0xC000_0005, "D3D12Core.dll+0x77", "D3D12Core.dll+0x77 psobench.exe+0x1234 KERNEL32.DLL+0x2DDA7");
+        assert_eq!(run.row.signature, "crashed:C0000005:D3D12Core.dll");
+
+        // Une pile où il n'y a que Windows : faute de mieux, l'endroit de l'exception.
+        let run = crashed(0xC000_0005, "ntdll.dll+0x4242", "ntdll.dll+0x4242 KERNEL32.DLL+0x2DDA7 ntdll.dll+0xC9C6C");
+        assert_eq!(run.row.signature, "crashed:C0000005:ntdll.dll");
+        assert_eq!(run.row.detail, "0xC0000005 (violation d'accès) dans ntdll.dll+0x4242");
+
+        // Pas de pile du tout, comme en écrivaient les versions précédentes.
+        let run = crashed(0xE06D_7363, "KERNELBASE.dll+0xC56CA", "");
+        assert_eq!((run.row.signature.as_str(), run.row.stack), ("crashed:E06D7363:KERNELBASE.dll", None));
+    }
+
+    #[test]
+    fn windows_and_the_c_library_only_pass_a_fault_along() {
+        for module in [
+            "ntdll.dll",
+            "KERNELBASE.dll",
+            "KERNEL32.DLL",
+            "ucrtbase.dll",
+            "ucrtbased.dll",
+            "VCRUNTIME140.dll",
+            "VCRUNTIME140_1.dll",
+            "MSVCP140.dll",
+            "msvcrt.dll",
+        ] {
+            assert!(relays(module), "{module}");
+        }
+        for module in ["amdxc64.dll", "nvwgf2umx.dll", "igd12umd64.dll", "D3D12Core.dll", "d3d10warp.dll", "dxgi.dll", "psobench.exe", "?"] {
+            assert!(!relays(module), "{module}");
+        }
     }
 
     #[test]

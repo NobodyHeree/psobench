@@ -301,6 +301,7 @@ fn run(options: &Options, session: &Session) -> Result<ExitCode, String> {
                 ms: None,
                 detail: report::main_line(&message),
                 removed_reason: None,
+                stack: None,
                 message: Some(message),
                 job: None,
             },

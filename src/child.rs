@@ -3,16 +3,16 @@
 //! C'est ici que le compilateur du pilote travaille. S'il plante ou se bloque, seul ce
 //! processus est perdu, et le parent sait quel pipeline en est la cause.
 
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
 use std::fmt::Write as _;
 use std::fs;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use windows::core::{Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, LUID};
+use windows::Win32::Foundation::{CloseHandle, HMODULE, LUID};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -21,11 +21,30 @@ use windows::Win32::Storage::FileSystem::WriteFile;
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
 use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::LibraryLoader::*;
+#[cfg(target_arch = "x86_64")]
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+use windows::Win32::System::Threading::{
+    CreateThread, GetCurrentProcess, SetThreadStackGuarantee, TerminateProcess, WaitForSingleObject, INFINITE, THREAD_CREATION_FLAGS,
+};
 
+use crate::adapters;
 use crate::job::{ChildStatus, Job, Kind, Outcome};
 
-/// Début de la ligne que l'enfant écrit sur sa sortie d'erreur quand il plante.
+/// Début de la ligne que l'enfant écrit sur sa sortie d'erreur quand il plante : le code de
+/// l'exception et l'endroit où elle a eu lieu.
 pub const CRASH_TAG: &str = "PSOBENCH-CRASH";
+
+/// Début de la ligne qui suit : la pile d'appels, de cet endroit vers ses appelants.
+pub const STACK_TAG: &str = "PSOBENCH-STACK";
+
+/// Le code de sortie d'un enfant arrêté par une erreur de psobench lui-même, et non du pilote.
+pub const PANIC_CODE: u32 = 101;
+
+/// Le nombre d'appels que la pile garde, au plus.
+#[cfg(target_arch = "x86_64")]
+const FRAMES: usize = 48;
+
+const STACK_OVERFLOW: u32 = 0xC000_00FD;
 
 pub fn main(job_path: Option<&String>) -> ExitCode {
     // SAFETY: réglages du processus, faits avant tout autre fil d'exécution.
@@ -34,10 +53,19 @@ pub fn main(job_path: Option<&String>) -> ExitCode {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
         SetUnhandledExceptionFilter(Some(on_crash));
     }
+    // Une erreur de psobench lui-même s'arrête sur place, avec le code que le parent lui
+    // connaît. Rien n'est déroulé : elle ne peut pas passer pour un plantage du pilote.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("{}", info.to_string().replace('\n', " "));
+        // SAFETY: fin immédiate de ce processus.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), PANIC_CODE);
+        }
+    }));
     let outcome = job_path
         .ok_or_else(|| "chemin du travail manquant".to_string())
         .and_then(|path| load(path))
-        .and_then(|job| build(&job))
+        .and_then(|job| alone(&job))
         .unwrap_or_else(|message| Outcome { status: ChildStatus::Setup, message: Some(message), ..Default::default() });
     println!("{}", serde_json::to_string(&outcome).unwrap_or_default());
     ExitCode::SUCCESS
@@ -45,52 +73,202 @@ pub fn main(job_path: Option<&String>) -> ExitCode {
 
 fn load(path: &str) -> Result<Job, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path} : {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("{path} : {e}"))
+    let job: Job = serde_json::from_str(&text).map_err(|e| format!("{path} : {e}"))?;
+    // Les fichiers du pipeline sont à côté de job.json, où que le dossier se trouve aujourd'hui.
+    Ok(job.anchored(Path::new(path).parent().unwrap_or(Path::new(""))))
+}
+
+/// Ouvre la carte du travail : par son identifiant s'il la désigne encore, sinon par son modèle.
+unsafe fn open(factory: &IDXGIFactory4, job: &Job) -> Result<IDXGIAdapter1, String> {
+    let by_luid = |high: i32, low: u32| factory.EnumAdapterByLuid::<IDXGIAdapter1>(LUID { LowPart: low, HighPart: high });
+    let known = job.vendor != 0 || job.device != 0;
+    // Le cas de tous les jours : l'identifiant vaut encore, et aucune énumération n'est faite.
+    if let Ok(adapter) = by_luid(job.luid_high, job.luid_low) {
+        let same = adapter.GetDesc1().is_ok_and(|desc| desc.VendorId == job.vendor && desc.DeviceId == job.device);
+        if same || !known {
+            return Ok(adapter);
+        }
+    }
+    let found = adapters::enumerate().map_err(|e| format!("impossible de lister les cartes : {e}"))?;
+    let Some(card) = adapters::locate(&found, (job.luid_high, job.luid_low), job.vendor, job.device) else {
+        if known {
+            return Err(format!(
+                "carte introuvable : {} [{:04X}:{:04X}] n'est pas sur cette machine (voir « psobench list »)",
+                job.adapter, job.vendor, job.device
+            ));
+        }
+        // Un travail écrit par une version qui ne notait que l'identifiant.
+        return Err("carte introuvable : ce travail la désigne par un identifiant que Windows change à chaque démarrage. \
+                    Relance « psobench run » pour le réécrire."
+            .to_string());
+    };
+    by_luid(card.luid_high, card.luid_low).map_err(|e| format!("carte introuvable : {e}"))
+}
+
+/// Crée le pipeline sur un fil que Windows lance lui-même, sans rien de Rust en dessous.
+///
+/// Sous `main`, la bibliothèque standard de Rust tend un filet qui, avec la chaîne MSVC,
+/// rattrape toute exception C++ et arrête le processus : le gestionnaire de plantage ne saurait
+/// jamais d'où elle venait. Sur ce fil, une exception que le pilote lance et que personne ne
+/// rattrape arrive au gestionnaire telle quelle, la pile encore en place.
+fn alone(job: &Job) -> Result<Outcome, String> {
+    struct Work<'a> {
+        job: &'a Job,
+        done: Option<Result<Outcome, String>>,
+    }
+    /// « system-unwind » : Rust ne tend pas son filet non plus sous une fonction déclarée ainsi.
+    unsafe extern "system-unwind" fn entry(parameter: *mut c_void) -> u32 {
+        // Si la pile déborde, Windows garde cette réserve au gestionnaire de plantage.
+        let mut reserve = 0x1_0000u32;
+        let _ = SetThreadStackGuarantee(&mut reserve);
+        let work = &mut *parameter.cast::<Work>();
+        work.done = Some(build(work.job));
+        0
+    }
+    type Bare = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    let mut work = Work { job, done: None };
+    // SAFETY: `work` vit jusqu'à la fin du fil, attendue ici. Les deux déclarations de `entry`
+    // désignent la même convention d'appel : seul ce que le compilateur en suppose diffère.
+    unsafe {
+        let start = std::mem::transmute::<unsafe extern "system-unwind" fn(*mut c_void) -> u32, Bare>(entry);
+        let thread = CreateThread(None, 0, Some(start), Some((&raw mut work).cast()), THREAD_CREATION_FLAGS(0), None)
+            .map_err(|e| format!("fil de travail : {e}"))?;
+        WaitForSingleObject(thread, INFINITE);
+        let _ = CloseHandle(thread);
+    }
+    work.done.unwrap_or_else(|| Err("le fil de travail s'est arrêté sans répondre".into()))
 }
 
 /// Tampon sur la pile : le gestionnaire de plantage n'alloue rien.
-struct StackText {
-    bytes: [u8; 512],
+struct StackText<const N: usize> {
+    bytes: [u8; N],
     len: usize,
 }
 
-impl std::fmt::Write for StackText {
+impl<const N: usize> StackText<N> {
+    fn new() -> Self {
+        StackText { bytes: [0; N], len: 0 }
+    }
+
+    /// La place qui reste.
+    fn room(&self) -> usize {
+        N - self.len
+    }
+
+    /// Envoie le texte sur la sortie d'erreur, d'un seul appel et sans tampon.
+    unsafe fn send(&self) {
+        if let Ok(handle) = GetStdHandle(STD_ERROR_HANDLE) {
+            let _ = WriteFile(handle, Some(&self.bytes[..self.len]), None, None);
+        }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackText<N> {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        let n = text.len().min(self.bytes.len() - self.len);
+        let n = text.len().min(N - self.len);
         self.bytes[self.len..self.len + n].copy_from_slice(&text.as_bytes()[..n]);
         self.len += n;
         Ok(())
     }
 }
 
-/// Écrit le code de l'exception et le module fautif, puis laisse Windows terminer le processus.
+/// Écrit le nom du module qui contient cette adresse, « ? » si aucun ne la contient, et rend le
+/// décalage de l'adresse depuis le début du module.
+unsafe fn module_of(address: usize, text: &mut impl std::fmt::Write) -> usize {
+    let mut module = HMODULE::default();
+    let mut path = [0u16; 260];
+    let (mut len, mut base) = (0usize, 0usize);
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module).is_ok() {
+        base = module.0 as usize;
+        len = (GetModuleFileNameW(Some(module), &mut path) as usize).min(path.len());
+    }
+    let start = path[..len].iter().rposition(|&c| c == b'\\' as u16).map_or(0, |i| i + 1);
+    if start == len {
+        let _ = text.write_str("?");
+    }
+    for &c in &path[start..len] {
+        let _ = text.write_char(if c < 128 && c != b' ' as u16 { c as u8 as char } else { '_' });
+    }
+    address.wrapping_sub(base)
+}
+
+/// Écrit ce que le parent lira du plantage, puis arrête le processus.
+///
+/// D'abord le code de l'exception et l'endroit où elle a eu lieu. Puis la pile d'appels : une
+/// exception C++ est levée depuis KERNELBASE.dll, un tas corrompu se remarque dans ntdll.dll, et
+/// c'est l'appelant qui dit quel module est en cause.
 unsafe extern "system" fn on_crash(info: *const EXCEPTION_POINTERS) -> i32 {
-    let mut text = StackText { bytes: [0; 512], len: 0 };
     if !info.is_null() && !(*info).ExceptionRecord.is_null() {
         let record = &*(*info).ExceptionRecord;
-        let address = record.ExceptionAddress as usize;
-        let mut module = HMODULE::default();
-        let mut path = [0u16; 260];
-        let (mut len, mut base) = (0usize, 0usize);
-        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, PCWSTR(address as *const u16), &mut module).is_ok() {
-            base = module.0 as usize;
-            len = (GetModuleFileNameW(Some(module), &mut path) as usize).min(path.len());
+        let code = record.ExceptionCode.0 as u32;
+        let mut text = StackText::<512>::new();
+        let _ = write!(text, "{CRASH_TAG} code=0x{code:08X} module=");
+        let offset = module_of(record.ExceptionAddress as usize, &mut text);
+        let _ = writeln!(text, " offset=0x{offset:X}");
+        // Cette ligne part avant la pile : si la remontée échoue, le parent l'a déjà.
+        text.send();
+        // Une pile qui a débordé n'a plus la place d'être remontée, et n'apprendrait rien.
+        if code != STACK_OVERFLOW && !(*info).ContextRecord.is_null() {
+            stack(&*(*info).ContextRecord);
         }
-        let start = path[..len].iter().rposition(|&c| c == b'\\' as u16).map_or(0, |i| i + 1);
-        let _ = write!(text, "{CRASH_TAG} code=0x{:08X} module=", record.ExceptionCode.0 as u32);
-        if start == len {
-            let _ = text.write_str("?");
-        }
-        for &c in &path[start..len] {
-            let _ = text.write_char(if c < 128 && c != b' ' as u16 { c as u8 as char } else { '_' });
-        }
-        let _ = writeln!(text, " offset=0x{:X}", address.wrapping_sub(base));
+        // Rien n'est déroulé après un plantage : libérer les objets d'un pilote en panne
+        // pourrait planter encore, ou ne jamais revenir.
+        let _ = TerminateProcess(GetCurrentProcess(), code);
     }
-    if let Ok(handle) = GetStdHandle(STD_ERROR_HANDLE) {
-        let _ = WriteFile(handle, Some(&text.bytes[..text.len]), None, None);
+    1 // EXCEPTION_EXECUTE_HANDLER : à défaut, Windows arrête le processus avec le code de l'exception.
+}
+
+/// Écrit la pile d'appels au moment de l'exception : une adresse par appel, sous la forme
+/// `module+0xDÉCALAGE`, de l'endroit fautif vers ses appelants.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+unsafe fn stack(context: &CONTEXT) {
+    // Une copie : remonter la pile réécrit les registres au fur et à mesure.
+    let mut context = *context;
+    let mut text = StackText::<2048>::new();
+    let _ = text.write_str(STACK_TAG);
+    for depth in 0..FRAMES {
+        // Passé le premier appel, une adresse nulle marque le bout de la pile. Et un nom de
+        // module peut tenir 260 caractères : il faut la place de l'écrire en entier.
+        if (depth > 0 && context.Rip == 0) || text.room() < 300 {
+            break;
+        }
+        let _ = text.write_str(" ");
+        let offset = module_of(context.Rip as usize, &mut text);
+        let _ = write!(text, "+0x{offset:X}");
+
+        let mut base = 0u64;
+        let entry = RtlLookupFunctionEntry(context.Rip, &mut base, None);
+        if entry.is_null() {
+            // Pas de table de déroulement : une fonction qui n'appelle personne, ou un saut dans
+            // le vide. L'adresse de retour est alors au sommet de la pile.
+            if !readable(context.Rsp as usize) {
+                break;
+            }
+            context.Rip = *(context.Rsp as *const u64);
+            context.Rsp += 8;
+        } else {
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+            let _ = RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, entry, &mut context, &mut data, &mut frame, None);
+        }
     }
-    1 // EXCEPTION_EXECUTE_HANDLER : le code de sortie du processus sera celui de l'exception.
+    let _ = text.write_str("\n");
+    text.send();
+}
+
+/// Sur un autre processeur, la pile n'est pas remontée : le parent s'en tient à l'endroit fautif.
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn stack(_context: &CONTEXT) {}
+
+/// Cette adresse peut-elle être lue sans faute ?
+#[cfg(target_arch = "x86_64")]
+unsafe fn readable(address: usize) -> bool {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    VirtualQuery(Some(address as *const c_void), &mut info, size_of_val(&info)) != 0
+        && info.State == MEM_COMMIT
+        && (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)).0 == 0
 }
 
 fn read(path: &Option<PathBuf>) -> Result<Vec<u8>, String> {
@@ -122,8 +300,7 @@ fn build(job: &Job) -> Result<Outcome, String> {
         }
 
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI : {e}"))?;
-        let adapter: IDXGIAdapter1 =
-            factory.EnumAdapterByLuid(LUID { LowPart: job.luid_low, HighPart: job.luid_high }).map_err(|e| format!("carte introuvable : {e}"))?;
+        let adapter = open(&factory, job)?;
         let mut device: Option<ID3D12Device2> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("création du périphérique : {e}"))?;
         let device = device.ok_or("création du périphérique : aucun résultat")?;
@@ -145,6 +322,13 @@ fn build(job: &Job) -> Result<Outcome, String> {
         let simulated = std::env::var(crate::runner::Simulation::VARIABLE).ok();
         match simulated.as_deref() {
             Some("crash") => std::ptr::write_volatile(8usize as *mut u32, 1),
+            Some("throw") => throw(),
+            // Un appel par un pointeur qui ne mène nulle part : l'exception n'est dans aucun module.
+            Some("jump") => std::mem::transmute::<usize, extern "C" fn()>(std::hint::black_box(16))(),
+            Some("panic") => panic!("erreur simulée"),
+            Some("overflow") => {
+                std::hint::black_box(recurse(1));
+            }
             Some("hang") => loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             },
@@ -198,6 +382,43 @@ fn build(job: &Job) -> Result<Outcome, String> {
         }
         Ok(outcome)
     }
+}
+
+/// Ce que `throw 1;` donne en C++ avec le compilateur de Microsoft : une exception que Windows
+/// lève depuis KERNELBASE.dll pour le compte de celui qui la lance, et que personne ne rattrape.
+/// Un pilote écrit en C++ plante de cette façon.
+unsafe fn throw() {
+    /// Ce que le compilateur écrit pour décrire le type lancé, ici `int`. Les adresses y sont
+    /// des décalages depuis une base, donnée avec l'exception : le début de ce bloc.
+    #[repr(C)]
+    struct Thrown {
+        /// `ThrowInfo` : attributs, destructeur, compatibilité, table des types.
+        info: [i32; 4],
+        /// `CatchableTypeArray` : un seul type.
+        array: [i32; 2],
+        /// `CatchableType` : type simple, son descripteur, pas de décalage, quatre octets, pas de copie.
+        catchable: [i32; 7],
+        _padding: i32,
+        /// `TypeDescriptor` : table virtuelle, nom démêlé (aucun des deux ne sert ici), nom décoré.
+        descriptor: [usize; 2],
+        name: [u8; 8],
+    }
+    static THROWN: Thrown =
+        Thrown { info: [0, 0, 0, 16], array: [1, 24], catchable: [1, 56, 0, -1, 0, 4, 0], _padding: 0, descriptor: [0; 2], name: *b".H\0\0\0\0\0\0" };
+    const _: () = assert!(std::mem::offset_of!(Thrown, array) == 16 && std::mem::offset_of!(Thrown, catchable) == 24);
+    const _: () = assert!(std::mem::offset_of!(Thrown, descriptor) == 56);
+
+    static VALUE: i32 = 1;
+    let base = (&raw const THROWN) as usize;
+    // Le code des exceptions C++ de Microsoft, puis sa marque, l'objet, sa description et la base.
+    RaiseException(0xE06D_7363, 1, Some(&[0x1993_0520, (&raw const VALUE) as usize, base, base]));
+}
+
+/// Un compilateur qui s'appelle lui-même sans fin, jusqu'à déborder de la pile.
+#[allow(unconditional_recursion)]
+fn recurse(depth: u64) -> u64 {
+    let filler = std::hint::black_box([depth; 32]);
+    recurse(depth + 1) + filler[0]
 }
 
 /// Pourquoi la carte est perdue, d'après Direct3D. `None` : elle ne l'est pas.

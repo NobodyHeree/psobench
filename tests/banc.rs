@@ -87,6 +87,108 @@ fn a_crash_is_reported_with_its_module_and_fails_the_run() {
     let row = run.row("simple");
     assert!(row.contains("PLANTÉ") && row.contains("0xC0000005") && row.contains("psobench.exe+0x"), "{row}");
     assert!(run.text.contains("Rejouer simple"), "{}", run.text);
+
+    // Le rapport garde la pile d'appels, de l'endroit de la faute jusqu'au lancement du fil.
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(out.join("rapport.json")).unwrap()).unwrap();
+    let result = &report["results"][0];
+    assert_eq!(result["signature"], "crashed:C0000005:psobench.exe");
+    let stack: Vec<&str> = result["stack"].as_array().expect("une pile").iter().filter_map(|frame| frame.as_str()).collect();
+    assert!(stack.len() >= 3 && stack[0].starts_with("psobench.exe+0x"), "{stack:?}");
+    assert!(stack.iter().any(|frame| frame.to_ascii_lowercase().starts_with("ntdll.dll+0x")), "{stack:?}");
+}
+
+#[test]
+fn an_exception_raised_through_windows_is_blamed_on_its_caller() {
+    // `throw` en C++ : Windows lève l'exception depuis KERNELBASE.dll, pour le compte de celui
+    // qui la lance. C'est lui que le résultat doit nommer.
+    let shaders = folder("exception-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("exception");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], Some("throw"));
+    assert_eq!(run.code, 1, "{}", run.text);
+    let row = run.row("simple");
+    assert!(row.contains("PLANTÉ") && row.contains("0xE06D7363 (exception C++ non rattrapée)"), "{row}");
+    assert!(row.contains("dans psobench.exe+0x") && row.contains(", via KERNELBASE.dll+0x"), "{row}");
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(out.join("rapport.json")).unwrap()).unwrap();
+    let result = &report["results"][0];
+    assert_eq!(result["signature"], "crashed:E06D7363:psobench.exe");
+    let stack: Vec<&str> = result["stack"].as_array().expect("une pile").iter().filter_map(|frame| frame.as_str()).collect();
+    assert!(stack[0].starts_with("KERNELBASE.dll+0x") && stack[1].starts_with("psobench.exe+0x"), "{stack:?}");
+}
+
+#[test]
+fn a_call_into_nowhere_is_blamed_on_its_caller() {
+    // Un pointeur de fonction qui ne mène nulle part : l'exception n'a lieu dans aucun module,
+    // et seule la pile dit qui a fait l'appel.
+    let shaders = folder("saut-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("saut");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], Some("jump"));
+    assert_eq!(run.code, 1, "{}", run.text);
+    let row = run.row("simple");
+    assert!(row.contains("PLANTÉ") && row.contains("0xC0000005") && row.contains("dans psobench.exe+0x") && row.contains(", via ?+0x10"), "{row}");
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(out.join("rapport.json")).unwrap()).unwrap();
+    assert_eq!(report["results"][0]["signature"], "crashed:C0000005:psobench.exe");
+}
+
+#[test]
+fn a_stack_overflow_is_still_reported_with_its_module() {
+    // Un compilateur qui s'appelle lui-même sans fin : il ne reste presque plus de pile pour le dire.
+    let shaders = folder("debordement-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("debordement");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], Some("overflow"));
+    assert_eq!(run.code, 1, "{}", run.text);
+    let row = run.row("simple");
+    assert!(row.contains("PLANTÉ") && row.contains("0xC00000FD (dépassement de pile) dans psobench.exe+0x"), "{row}");
+}
+
+#[test]
+fn an_error_of_psobench_itself_is_not_a_driver_fault() {
+    let shaders = folder("erreur-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("erreur");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], Some("panic"));
+    assert_eq!(run.code, 0, "{}", run.text);
+    let row = run.row("simple");
+    assert!(row.contains("non tenté") && row.contains("erreur interne de psobench") && row.contains("erreur simulée"), "{row}");
+    assert!(!run.text.contains("Rejouer"), "{}", run.text);
+}
+
+#[test]
+fn a_job_is_replayed_after_a_restart_and_from_another_folder() {
+    let shaders = folder("rejeu-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("rejeu");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+
+    // Le travail désigne ses fichiers par leur nom, et sa carte par son modèle aussi.
+    let read = |path: &Path| -> serde_json::Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    let mut job = read(&out.join("simple").join("job.json"));
+    assert_eq!((&job["root_signature"], &job["cs"]), (&serde_json::json!("racine.bin"), &serde_json::json!("cs.dxil")));
+    assert!(job["adapter"].as_str().is_some_and(|name| name.contains(SOFTWARE)) && job["vendor"].as_u64().is_some_and(|id| id != 0), "{job}");
+
+    // Le lendemain : Windows a donné un autre identifiant à la carte, et le dossier a changé de place.
+    let moved = folder("rejeu-ailleurs").join("simple");
+    fs::rename(out.join("simple"), &moved).unwrap();
+    let job_path = moved.join("job.json");
+    (job["luid_high"], job["luid_low"]) = (0x1234.into(), 0x7FFF_0001u32.into());
+    fs::write(&job_path, job.to_string()).unwrap();
+    let replay = |path: &Path| -> serde_json::Value {
+        let child = psobench(&["--child", text(path)], None);
+        assert_eq!(child.code, 0, "{}", child.text);
+        serde_json::from_str(child.text.lines().last().unwrap_or_default()).unwrap_or_else(|_| panic!("{}", child.text))
+    };
+    assert_eq!(replay(&job_path)["status"], "ok");
+
+    // Une carte qui n'est pas sur cette machine : le rejeu le dit, et ne prend pas la première venue.
+    (job["adapter"], job["vendor"], job["device"]) = ("Carte d'ailleurs".into(), 0x1234.into(), 0x5678.into());
+    fs::write(&job_path, job.to_string()).unwrap();
+    let answer = replay(&job_path);
+    assert_eq!(answer["status"], "setup");
+    assert!(answer["message"].as_str().is_some_and(|m| m.contains("carte introuvable : Carte d'ailleurs [1234:5678]")), "{answer}");
 }
 
 #[test]

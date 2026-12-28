@@ -1,4 +1,5 @@
-//! Liste des cartes graphiques vues par DXGI, la plus puissante d'abord.
+//! Les cartes graphiques vues par DXGI, dans l'ordre où DXGI les donne quand on lui demande la
+//! plus puissante d'abord.
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::*;
@@ -29,7 +30,24 @@ impl Adapter {
     }
 }
 
+/// Les cartes à choisir : une ligne par carte.
 pub fn list() -> windows::core::Result<Vec<Adapter>> {
+    let mut found: Vec<Adapter> = Vec::new();
+    for adapter in enumerate()? {
+        // Un écran virtuel (bureau à distance, casque) fait réapparaître la carte sur laquelle
+        // il s'appuie : même puce, même pilote. Une seule ligne suffit.
+        let seen = found.iter().any(|a| {
+            a.name == adapter.name && a.vendor == adapter.vendor && a.device == adapter.device && a.driver == adapter.driver && a.vram == adapter.vram
+        });
+        if !seen {
+            found.push(Adapter { index: found.len(), ..adapter });
+        }
+    }
+    Ok(found)
+}
+
+/// Tout ce que DXGI énumère, chaque entrée avec son identifiant du moment.
+pub fn enumerate() -> windows::core::Result<Vec<Adapter>> {
     let mut found = Vec::new();
     // SAFETY: appels DXGI simples, chaque interface est tenue par son objet Rust.
     unsafe {
@@ -47,18 +65,6 @@ pub fn list() -> windows::core::Result<Vec<Adapter>> {
                 format!("{}.{}.{}.{}", v >> 48, (v >> 32) & 0xffff, (v >> 16) & 0xffff, v & 0xffff)
             });
             let name = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
-            // Un écran virtuel (bureau à distance, casque) fait réapparaître la carte sur laquelle
-            // il s'appuie : même puce, même pilote. Une seule ligne suffit.
-            let seen = found.iter().any(|a: &Adapter| {
-                a.name == name
-                    && a.vendor == desc.VendorId
-                    && a.device == desc.DeviceId
-                    && a.driver == driver
-                    && a.vram == desc.DedicatedVideoMemory as u64
-            });
-            if seen {
-                continue;
-            }
             found.push(Adapter {
                 index: found.len(),
                 name,
@@ -73,6 +79,22 @@ pub fn list() -> windows::core::Result<Vec<Adapter>> {
         }
     }
     Ok(found)
+}
+
+/// La carte qu'un travail désigne, parmi celles de `enumerate`.
+///
+/// Son identifiant la désigne à coup sûr, tant qu'il vaut : Windows en donne un nouveau à chaque
+/// démarrage et à chaque installation de pilote, et l'ancien ne désigne alors plus rien, ou
+/// désigne une autre carte. Le modèle (fabricant et puce) prend le relais. `vendor` et `device`
+/// à zéro : un travail écrit avant que le modèle y figure, que seul son identifiant désigne.
+pub fn locate(adapters: &[Adapter], luid: (i32, u32), vendor: u32, device: u32) -> Option<&Adapter> {
+    let known = vendor != 0 || device != 0;
+    let model = |a: &&Adapter| a.vendor == vendor && a.device == device;
+    match adapters.iter().find(|a| (a.luid_high, a.luid_low) == luid) {
+        Some(adapter) if !known || model(&adapter) => Some(adapter),
+        _ if known => adapters.iter().find(model),
+        _ => None,
+    }
 }
 
 /// `None` : la première carte matérielle. Un nombre : son rang dans `list`. Un texte : une partie du nom.
@@ -141,6 +163,28 @@ mod tests {
         // Un rang reste un rang, même quand un nom contient ce chiffre.
         assert_eq!(pick(&cards(), Some("2")).unwrap().index, 2);
         assert!(pick(&cards(), Some("79")).unwrap_err().contains("numéro 79"));
+    }
+
+    #[test]
+    fn a_job_finds_its_card_by_its_identifier_then_by_its_model() {
+        let mut cards = cards();
+        (cards[0].vendor, cards[0].device) = (0x1414, 0x008C);
+        (cards[2].vendor, cards[2].device) = (0x1002, 0x164E);
+        let found = |luid: (i32, u32), vendor: u32, device: u32| locate(&cards, luid, vendor, device).map(|a| a.index);
+
+        // Le même jour : l'identifiant désigne la carte.
+        assert_eq!(found((0, 1), 0x1002, 0x744C), Some(1));
+        // Après un redémarrage, il ne désigne plus rien : le modèle la retrouve.
+        assert_eq!(found((0, 99), 0x1002, 0x744C), Some(1));
+        // Ou il désigne une autre carte, et ce n'est pas elle qu'il faut prendre.
+        assert_eq!(found((0, 2), 0x1002, 0x744C), Some(1));
+        assert_eq!(found((0, 1), 0x1414, 0x008C), Some(0));
+        // Une carte qui n'est pas sur cette machine.
+        assert_eq!(found((0, 1), 0x10DE, 0x2684), None);
+
+        // Un travail d'avant : seul son identifiant le dit, et rien ne le remplace.
+        assert_eq!(found((0, 2), 0, 0), Some(2));
+        assert_eq!(found((0, 99), 0, 0), None);
     }
 
     #[test]

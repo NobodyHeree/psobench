@@ -69,12 +69,16 @@ pub struct Row {
     pub kind: &'static str,
     pub status: Status,
     /// Le résultat en une chaîne stable, sans temps ni adresse : `ok`, `refused:80070057`,
-    /// `crashed:C0000005:amdxc64.dll`, `hung`... Deux tests se comparent là-dessus.
+    /// `crashed:C0000005:amdxc64.dll`, `hung`... Deux tests se comparent là-dessus. Pour un
+    /// plantage, le module est celui que la pile d'appels met en cause.
     pub signature: String,
     pub ms: Option<f64>,
     pub detail: String,
     /// Pour une carte perdue, la raison que Direct3D en donne. `null` pour tout autre résultat.
     pub removed_reason: Option<RemovedReason>,
+    /// Pour un plantage, la pile d'appels : `module+0xDÉCALAGE`, de l'endroit de l'exception vers
+    /// ses appelants. `null` pour tout autre résultat, ou quand elle n'a pas pu être remontée.
+    pub stack: Option<Vec<String>>,
     /// Le message complet, quand `detail` n'en garde que la première ligne.
     pub message: Option<String>,
     /// Le fichier à rejouer avec `psobench --child`.
@@ -168,6 +172,7 @@ mod tests {
             ms: None,
             detail: String::new(),
             removed_reason: None,
+            stack: None,
             message: None,
             job: None,
         }

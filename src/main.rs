@@ -153,8 +153,7 @@ impl Session {
         plan::Context {
             dxc: &self.dxc,
             sm: &options.sm,
-            luid_high: self.adapter.luid_high,
-            luid_low: self.adapter.luid_low,
+            adapter: &self.adapter,
             out: &options.out,
             validate: options.validate,
             disable_cache: !options.keep_cache,
@@ -301,6 +300,7 @@ fn run(options: &Options, session: &Session) -> Result<ExitCode, String> {
                 ms: None,
                 detail: report::main_line(&message),
                 removed_reason: None,
+                stack: None,
                 message: Some(message),
                 job: None,
             },

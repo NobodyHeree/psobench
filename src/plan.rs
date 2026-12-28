@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::adapters::Adapter;
 use crate::dxc::{Binding, Dxc, Param, Shader};
 use crate::job::{Element, Job, Kind};
 use crate::rootsig::{self, Visibility};
@@ -239,8 +240,8 @@ pub fn discover(root: &Path) -> Result<(Vec<Pipeline>, Vec<String>), String> {
 pub struct Context<'a> {
     pub dxc: &'a Dxc,
     pub sm: &'a str,
-    pub luid_high: i32,
-    pub luid_low: u32,
+    /// La carte sur laquelle les pipelines seront créés.
+    pub adapter: &'a Adapter,
     pub out: &'a Path,
     pub validate: bool,
     pub disable_cache: bool,
@@ -472,17 +473,21 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
         let sm = source.sm.as_deref().unwrap_or(ctx.sm);
         compile_text(&name, &source.text, source.stage, &source.entry, sm, &source.defines, source.path.parent())
     };
+    // Chaque fichier est noté dans le travail par son seul nom : le dossier se rejoue où qu'il soit.
     let save = |name: &str, bytes: &[u8]| -> Result<PathBuf, String> {
         let path = dir.join(name);
         fs::write(&path, bytes).map_err(|e| format!("{} : {e}", path.display()))?;
-        Ok(path)
+        Ok(PathBuf::from(name))
     };
 
     let mut job = Job {
         name: pipeline.name.clone(),
         kind: pipeline.kind(),
-        luid_high: ctx.luid_high,
-        luid_low: ctx.luid_low,
+        luid_high: ctx.adapter.luid_high,
+        luid_low: ctx.adapter.luid_low,
+        adapter: ctx.adapter.name.clone(),
+        vendor: ctx.adapter.vendor,
+        device: ctx.adapter.device,
         root_signature: PathBuf::new(),
         cs: None,
         vs: None,
@@ -612,7 +617,7 @@ pub fn prepare(ctx: &Context, pipeline: &Pipeline) -> Result<Prepared, String> {
     let root = rootsig::build(&stages, job.kind == Kind::Graphics, requires)?;
     job.root_signature = save("racine.bin", &root)?;
     let json = serde_json::to_vec_pretty(&job).map_err(|e| e.to_string())?;
-    let job_path = save("job.json", &json)?;
+    let job_path = dir.join(save("job.json", &json)?);
     let source_text = pipeline.sources().map(|s| s.text.as_str()).collect::<Vec<_>>().join("\n");
     Ok(Prepared { job, job_path, note, source_text })
 }

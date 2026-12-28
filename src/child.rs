@@ -7,7 +7,7 @@ use std::ffi::{c_void, CString};
 use std::fmt::Write as _;
 use std::fs;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -27,6 +27,7 @@ use windows::Win32::System::Threading::{
     CreateThread, GetCurrentProcess, SetThreadStackGuarantee, TerminateProcess, WaitForSingleObject, INFINITE, THREAD_CREATION_FLAGS,
 };
 
+use crate::adapters;
 use crate::job::{ChildStatus, Job, Kind, Outcome};
 
 /// Début de la ligne que l'enfant écrit sur sa sortie d'erreur quand il plante : le code de
@@ -72,7 +73,36 @@ pub fn main(job_path: Option<&String>) -> ExitCode {
 
 fn load(path: &str) -> Result<Job, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("{path} : {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("{path} : {e}"))
+    let job: Job = serde_json::from_str(&text).map_err(|e| format!("{path} : {e}"))?;
+    // Les fichiers du pipeline sont à côté de job.json, où que le dossier se trouve aujourd'hui.
+    Ok(job.anchored(Path::new(path).parent().unwrap_or(Path::new(""))))
+}
+
+/// Ouvre la carte du travail : par son identifiant s'il la désigne encore, sinon par son modèle.
+unsafe fn open(factory: &IDXGIFactory4, job: &Job) -> Result<IDXGIAdapter1, String> {
+    let by_luid = |high: i32, low: u32| factory.EnumAdapterByLuid::<IDXGIAdapter1>(LUID { LowPart: low, HighPart: high });
+    let known = job.vendor != 0 || job.device != 0;
+    // Le cas de tous les jours : l'identifiant vaut encore, et aucune énumération n'est faite.
+    if let Ok(adapter) = by_luid(job.luid_high, job.luid_low) {
+        let same = adapter.GetDesc1().is_ok_and(|desc| desc.VendorId == job.vendor && desc.DeviceId == job.device);
+        if same || !known {
+            return Ok(adapter);
+        }
+    }
+    let found = adapters::enumerate().map_err(|e| format!("impossible de lister les cartes : {e}"))?;
+    let Some(card) = adapters::locate(&found, (job.luid_high, job.luid_low), job.vendor, job.device) else {
+        if known {
+            return Err(format!(
+                "carte introuvable : {} [{:04X}:{:04X}] n'est pas sur cette machine (voir « psobench list »)",
+                job.adapter, job.vendor, job.device
+            ));
+        }
+        // Un travail écrit par une version qui ne notait que l'identifiant.
+        return Err("carte introuvable : ce travail la désigne par un identifiant que Windows change à chaque démarrage. \
+                    Relance « psobench run » pour le réécrire."
+            .to_string());
+    };
+    by_luid(card.luid_high, card.luid_low).map_err(|e| format!("carte introuvable : {e}"))
 }
 
 /// Crée le pipeline sur un fil que Windows lance lui-même, sans rien de Rust en dessous.
@@ -270,8 +300,7 @@ fn build(job: &Job) -> Result<Outcome, String> {
         }
 
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| format!("DXGI : {e}"))?;
-        let adapter: IDXGIAdapter1 =
-            factory.EnumAdapterByLuid(LUID { LowPart: job.luid_low, HighPart: job.luid_high }).map_err(|e| format!("carte introuvable : {e}"))?;
+        let adapter = open(&factory, job)?;
         let mut device: Option<ID3D12Device2> = None;
         D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| format!("création du périphérique : {e}"))?;
         let device = device.ok_or("création du périphérique : aucun résultat")?;

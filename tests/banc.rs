@@ -157,6 +157,41 @@ fn an_error_of_psobench_itself_is_not_a_driver_fault() {
 }
 
 #[test]
+fn a_job_is_replayed_after_a_restart_and_from_another_folder() {
+    let shaders = folder("rejeu-shaders");
+    fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();
+    let out = folder("rejeu");
+    let run = psobench(&["run", text(&shaders), "--adapter", SOFTWARE, "--out", text(&out)], None);
+    assert_eq!(run.code, 0, "{}", run.text);
+
+    // Le travail désigne ses fichiers par leur nom, et sa carte par son modèle aussi.
+    let read = |path: &Path| -> serde_json::Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() };
+    let mut job = read(&out.join("simple").join("job.json"));
+    assert_eq!((&job["root_signature"], &job["cs"]), (&serde_json::json!("racine.bin"), &serde_json::json!("cs.dxil")));
+    assert!(job["adapter"].as_str().is_some_and(|name| name.contains(SOFTWARE)) && job["vendor"].as_u64().is_some_and(|id| id != 0), "{job}");
+
+    // Le lendemain : Windows a donné un autre identifiant à la carte, et le dossier a changé de place.
+    let moved = folder("rejeu-ailleurs").join("simple");
+    fs::rename(out.join("simple"), &moved).unwrap();
+    let job_path = moved.join("job.json");
+    (job["luid_high"], job["luid_low"]) = (0x1234.into(), 0x7FFF_0001u32.into());
+    fs::write(&job_path, job.to_string()).unwrap();
+    let replay = |path: &Path| -> serde_json::Value {
+        let child = psobench(&["--child", text(path)], None);
+        assert_eq!(child.code, 0, "{}", child.text);
+        serde_json::from_str(child.text.lines().last().unwrap_or_default()).unwrap_or_else(|_| panic!("{}", child.text))
+    };
+    assert_eq!(replay(&job_path)["status"], "ok");
+
+    // Une carte qui n'est pas sur cette machine : le rejeu le dit, et ne prend pas la première venue.
+    (job["adapter"], job["vendor"], job["device"]) = ("Carte d'ailleurs".into(), 0x1234.into(), 0x5678.into());
+    fs::write(&job_path, job.to_string()).unwrap();
+    let answer = replay(&job_path);
+    assert_eq!(answer["status"], "setup");
+    assert!(answer["message"].as_str().is_some_and(|m| m.contains("carte introuvable : Carte d'ailleurs [1234:5678]")), "{answer}");
+}
+
+#[test]
 fn a_hang_is_stopped_at_the_timeout() {
     let shaders = folder("blocage-shaders");
     fs::write(shaders.join("simple.cs.hlsl"), SIMPLE).unwrap();

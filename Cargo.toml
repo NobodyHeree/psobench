@@ -1,6 +1,6 @@
 [package]
 name = "psobench"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Banc de test de compilation de pipelines Direct3D 12, un processus par pipeline"
 

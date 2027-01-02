@@ -3,3 +3,9 @@
 # impose celui que Rust fournit. Sans effet avec la chaîne MSVC.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-self-contained=yes"]
+
+# Avec la chaîne MSVC, la bibliothèque C est mise dans le programme : il ne demande pas les DLL
+# de Visual C++, qui ne viennent pas avec Windows. scripts\package.ps1 le vérifie avant de faire
+# le paquet d'une release.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -13,6 +13,9 @@ Feed it a folder of HLSL shaders: `psobench` compiles each stage with `dxc` and 
 
 ## Quick Start
 
+### Download
+Each [release](https://github.com/NobodyHeree/psobench/releases) has `psobench-win64.zip`: `psobench.exe`, the DirectX Shader Compiler DLLs it loads (`dxcompiler.dll`, `dxil.dll`) and their licences. Unzip it anywhere and run `psobench.exe list`. `SHA256SUMS.txt` holds the zip's SHA-256. To build it yourself instead:
+
 ### Prerequisites
 * Windows 10/11 with Direct3D 12
 * Rust toolchain (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`)

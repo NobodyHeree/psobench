@@ -1,0 +1,67 @@
+name: Publication
+
+# Un tag vX.Y.Z : le programme est vérifié, empaqueté avec le compilateur de shaders qu'il charge,
+# puis publié comme release de ce tag. Lancé à la main, le workflow fait tout sauf publier : de
+# quoi voir le paquet avant de poser le tag.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Le compilateur de shaders de Microsoft, épinglé par version et par empreinte. Le même que dans
+  # ci.yml : la release livre celui avec lequel les tests passent.
+  DXC_TAG: v1.10.2611
+  DXC_ZIP: dxc_2026_11_26.zip
+  DXC_SHA256: C3A3A2AE487B80907671EB2B141749A875FE316F50DE228D1BF20EB96374F113
+
+jobs:
+  publier:
+    name: Tests, paquet et release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Installer Rust stable
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+
+      - name: Télécharger DXC
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download $env:DXC_TAG --repo microsoft/DirectXShaderCompiler --pattern $env:DXC_ZIP --dir $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "${env:DXC_ZIP} n'a pas pu être téléchargé." }
+          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ZIP
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash
+          if ($hash -ne $env:DXC_SHA256) { throw "Empreinte inattendue pour ${env:DXC_ZIP} : $hash" }
+          Expand-Archive -Path $zip -DestinationPath tools/dxc
+
+      # Les machines de GitHub n'ont pas de carte graphique : tout passe par le rendu logiciel.
+      - name: Tests
+        run: cargo test --locked
+
+      # Sur un tag, celui-ci doit être la version de Cargo.toml, et CHANGELOG.md en avoir les notes.
+      - name: Paquet
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/package.ps1 -Tag $env:TAG
+
+      - name: Publier la release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create $env:TAG dist/psobench-win64.zip dist/SHA256SUMS.txt --title "psobench $env:TAG" --notes-file dist/notes.md --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "La release $env:TAG n'a pas pu être publiée." }
